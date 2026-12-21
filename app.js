@@ -3,17 +3,25 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 /* ====================== voices ====================== */
+// Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
+// Cantonese only has 3 real voices (2 female, 1 male); the 4th is 雲龍 read a little lower.
 const VOICES = {
-  yue: [['zh-HK-HiuMaanNeural', '曉曼（女）'], ['zh-HK-HiuGaaiNeural', '曉佳（女）'], ['zh-HK-WanLungNeural', '雲龍（男）']],
-  eng: [['en-GB-SoniaNeural', 'Sonia 英式（女）'], ['en-GB-RyanNeural', 'Ryan 英式（男）'], ['en-GB-LibbyNeural', 'Libby 英式（女）'],
-        ['en-US-AvaNeural', 'Ava 美式（女）'], ['en-US-AndrewNeural', 'Andrew 美式（男）'], ['en-US-EmmaNeural', 'Emma 美式（女）'],
-        ['en-US-BrianNeural', 'Brian 美式（男）'], ['en-AU-NatashaNeural', 'Natasha 澳洲（女）']],
-  cmn: [['zh-CN-XiaoxiaoNeural', '曉曉 內地（女）'], ['zh-CN-YunxiNeural', '雲希 內地（男）'], ['zh-CN-YunyangNeural', '雲揚 內地（男，新聞）'],
-        ['zh-TW-HsiaoChenNeural', '曉臻 台灣（女）'], ['zh-TW-YunJheNeural', '雲哲 台灣（男）'], ['zh-TW-HsiaoYuNeural', '曉雨 台灣（女）']],
+  yue: [['zh-HK-HiuMaanNeural', '曉曼', 'f', '香港'], ['zh-HK-HiuGaaiNeural', '曉佳', 'f', '香港'],
+        ['zh-HK-WanLungNeural', '雲龍', 'm', '香港'], ['zh-HK-WanLungNeural~low', '雲龍 低沉版', 'm', '香港']],
+  eng: [['en-GB-SoniaNeural', 'Sonia', 'f', '英式'], ['en-GB-LibbyNeural', 'Libby', 'f', '英式'], ['en-HK-YanNeural', 'Yan', 'f', '香港口音'],
+        ['en-US-JennyNeural', 'Jenny', 'f', '美式'], ['en-US-AriaNeural', 'Aria', 'f', '美式'],
+        ['en-GB-RyanNeural', 'Ryan', 'm', '英式'], ['en-GB-ThomasNeural', 'Thomas', 'm', '英式'], ['en-HK-SamNeural', 'Sam', 'm', '香港口音'],
+        ['en-US-GuyNeural', 'Guy', 'm', '美式'], ['en-US-ChristopherNeural', 'Christopher', 'm', '美式']],
+  cmn: [['zh-CN-XiaoxiaoNeural', '曉曉', 'f', '內地'], ['zh-CN-XiaoyiNeural', '曉伊', 'f', '內地'], ['zh-TW-HsiaoChenNeural', '曉臻', 'f', '台灣'],
+        ['zh-TW-HsiaoYuNeural', '曉雨', 'f', '台灣'], ['zh-CN-YunxiNeural', '雲希', 'm', '內地'], ['zh-CN-YunjianNeural', '雲健', 'm', '內地'],
+        ['zh-CN-YunyangNeural', '雲揚（新聞）', 'm', '內地'], ['zh-TW-YunJheNeural', '雲哲', 'm', '台灣']],
 };
+const VARIANTS = { low: '-12Hz' };
+function voiceSeg(id) { const [voice, v] = String(id).split('~'); return v && VARIANTS[v] ? { voice, pitch: VARIANTS[v] } : { voice }; }
+const voiceLabel = x => `${x[2] === 'f' ? '♀ 女聲' : '♂ 男聲'}　${x[1]}（${x[3]}）`;
 const DEVICE_LANG = { yue: 'zh-HK', eng: 'en-GB', cmn: 'zh-CN' };
 const SPEEDS = [0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0];
 
@@ -25,6 +33,7 @@ function loadSettings() {
   catch (e) { return { ...DEFAULTS }; }
 }
 const S = loadSettings();
+for (const g of Object.keys(VOICES)) if (!VOICES[g].some(x => x[0] === S.voice[g])) S.voice[g] = DEFAULTS.voice[g];
 function saveSettings() { localStorage.setItem('reader.settings', JSON.stringify(S)); }
 const useCloud = () => !!(S.server && S.key && !S.forceDevice);
 
@@ -178,7 +187,7 @@ class CloudNarrator {
       if (to > from && (secs + e > budget || chars + sp.length > 4200)) break;
       const v = voiceFor(ss[i].t, group);
       if (v !== last) { if (++changes > 45 && to > from) break; last = v; }
-      if (sp) segs.push({ voice: v, text: sp, pause: (ss[i].p || ss[i].h) && i > from ? 350 : 0 });
+      if (sp) segs.push({ ...voiceSeg(v), text: sp, pause: (ss[i].p || ss[i].h) && i > from ? 350 : 0 });
       est.push(e); secs += e; chars += sp.length; to = i + 1;
     }
     this.planFrom = to; this.planN++;
@@ -738,9 +747,9 @@ $('linkOk').onclick = async () => {
 function fillVoices() {
   for (const g of ['yue', 'eng', 'cmn']) {
     const sel = $('voice_' + g);
-    sel.innerHTML = VOICES[g].map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('');
+    sel.innerHTML = VOICES[g].map(x => `<option value="${x[0]}">${esc(voiceLabel(x))}</option>`).join('');
     sel.value = S.voice[g];
-    sel.onchange = () => { S.voice[g] = sel.value; saveSettings(); };
+    sel.onchange = () => { S.voice[g] = sel.value; saveSettings(); restartIfPlaying(); };
   }
   $('mixEnglish').checked = S.mixEnglish;
   $('mixEnglish').onchange = () => { S.mixEnglish = $('mixEnglish').checked; saveSettings(); };
@@ -765,7 +774,7 @@ $('saveServer').onclick = async () => {
   S.server = $('serverUrl').value.trim().replace(/\/+$/, ''); S.key = $('serverKey').value.trim(); saveSettings();
   $('serverState').textContent = '測試緊…';
   try {
-    const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: [{ voice: S.voice.yue, text: '測試' }] }) });
+    const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: [{ ...voiceSeg(S.voice.yue), text: '測試' }] }) });
     $('serverState').textContent = r.ok ? '✅ 伺服器正常' : r.status === 401 ? '❌ 密碼唔啱' : `❌ 出錯（${r.status}）`;
   } catch (e) { $('serverState').textContent = '❌ 連唔到伺服器'; }
 };
@@ -777,15 +786,46 @@ $('shareSetup').onclick = async () => {
   try { await navigator.clipboard.writeText(link); $('serverState').textContent = '已複製連結，可以傳畀家人（WhatsApp）'; }
   catch (e) { $('serverState').textContent = link; }
 };
+const SAMPLES = { yue: '你好，我係你嘅朗讀助手。今日天氣幾好，我哋一齊睇書啦。', eng: 'Hello, I will read your books and documents aloud.', cmn: '你好，我会为你朗读书本和文件。' };
+let sampleAudio = null;
+async function playSample(voiceId, group) {
+  if (sampleAudio) { sampleAudio.pause(); sampleAudio = null; }
+  if (!useCloud()) { const u = new SpeechSynthesisUtterance(SAMPLES[group]); u.lang = DEVICE_LANG[group]; const v = deviceNarrator.pick(u.lang); if (v) u.voice = v; speechSynthesis.cancel(); speechSynthesis.speak(u); return; }
+  const segs = [{ ...voiceSeg(voiceId), text: SAMPLES[group] }];
+  const key = await hashKey(JSON.stringify(segs));
+  let blob = null;
+  try { const hit = await DB.get('audio', key); if (hit) blob = hit.blob; } catch (e) { }
+  if (!blob) {
+    const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: segs }) });
+    if (!r.ok) throw new Error(r.status === 401 ? '密碼唔啱' : '伺服器出錯 ' + r.status);
+    blob = await r.blob();
+    DB.put('audio', { k: key, blob, t: Date.now(), size: blob.size }).catch(() => { });
+  }
+  sampleAudio = new Audio(URL.createObjectURL(blob)); sampleAudio.playbackRate = S.rate; sampleAudio.play();
+}
 $('testVoice').onclick = async () => {
-  const samples = { yue: '你好，我係你嘅朗讀助手，今日天氣幾好。', eng: 'Hello, I will read your books and documents aloud.', cmn: '你好，我会为你朗读书本和文件。' };
   const group = A.book ? A.book.group : 'yue';
-  if (!useCloud()) { const u = new SpeechSynthesisUtterance(samples[group]); u.lang = DEVICE_LANG[group]; const v = deviceNarrator.pick(u.lang); if (v) u.voice = v; speechSynthesis.speak(u); return; }
-  try {
-    const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: [{ voice: S.voice[group], text: samples[group] }] }) });
-    if (!r.ok) throw new Error(r.status);
-    const a = new Audio(URL.createObjectURL(await r.blob())); a.playbackRate = S.rate; a.play();
-  } catch (e) { alert('試聽失敗：' + e.message); }
+  try { await playSample(S.voice[group], group); } catch (e) { alert('試聽失敗：' + e.message); }
+};
+
+/* ---- voice picker in the player: each person picks their own voice on their own phone ---- */
+$('voiceBtn').onclick = () => {
+  const group = A.book ? A.book.group : 'yue';
+  const name = { yue: '廣東話', eng: 'English', cmn: '普通話' }[group];
+  $('voiceSheetTitle').textContent = `揀${name}聲音`;
+  $('voiceList').innerHTML = VOICES[group].map(x => `<div class="voiceRow${x[0] === S.voice[group] ? ' on' : ''}" data-v="${x[0]}">
+      <button class="pick">${esc(voiceLabel(x))}${x[0] === S.voice[group] ? '　✓' : ''}</button><button class="try" aria-label="試聽">▶ 試聽</button></div>`).join('');
+  $('voiceNote').textContent = useCloud() ? '' : '未接駁聲音伺服器：而家試聽係手機內置聲音。';
+  $('voiceList').querySelectorAll('.voiceRow').forEach(row => {
+    const v = row.dataset.v;
+    row.querySelector('.try').onclick = async () => { try { await playSample(v, group); } catch (e) { alert('試聽失敗：' + e.message); } };
+    row.querySelector('.pick').onclick = () => {
+      S.voice[group] = v; saveSettings(); sheet('voiceSheet', false);
+      if (sampleAudio) sampleAudio.pause();
+      restartIfPlaying(); status('已轉聲音：' + VOICES[group].find(x => x[0] === v)[1]);
+    };
+  });
+  sheet('voiceSheet', true);
 };
 
 /* ====================== install / start ====================== */

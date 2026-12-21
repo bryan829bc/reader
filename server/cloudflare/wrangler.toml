@@ -1,0 +1,10 @@
+name = "reader-tts"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+AZURE_REGION = "eastasia"
+ALLOWED_ORIGIN = "*"   # the X-Reader-Key protects the server; "*" lets any copy of the app use it
+# Secrets (not in this file): run
+#   npx wrangler secret put AZURE_KEY
+#   npx wrangler secret put READER_KEY

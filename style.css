@@ -74,3 +74,10 @@ header.top h1{font-size:24px;margin:0;flex:1}
 .card label.check{display:flex;gap:10px;align-items:center;color:var(--txt);margin:8px 0}
 .card label.check input{width:24px;height:24px}
 details.card summary{font-size:18px;cursor:pointer}
+
+.subBtns{flex-wrap:wrap}
+.subBtns button{flex:1 1 40%;min-width:0}
+.voiceRow{display:flex;gap:8px;margin:8px 0}
+.voiceRow .pick{flex:1;text-align:left;font-size:18px}
+.voiceRow .try{flex:0 0 auto;font-size:16px}
+.voiceRow.on .pick{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:700}

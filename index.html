@@ -89,6 +89,7 @@
       <button class="round" id="nextBtn" aria-label="下一句">⏭</button>
     </div>
     <div class="subBtns">
+      <button id="voiceBtn">🗣 聲音</button>
       <button id="speedBtn">速度 1.0x</button>
       <button id="sleepBtn">定時 關</button>
       <button id="chapBtn">章節</button>
@@ -96,6 +97,15 @@
     <div id="status" class="status"></div>
   </footer>
 </section>
+
+<div id="voiceSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2 id="voiceSheetTitle">揀聲音</h2>
+    <p id="voiceNote" class="hint"></p>
+    <div id="voiceList"></div>
+    <button class="big ghost" data-close>關閉</button>
+  </div>
+</div>
 
 <div id="chapSheet" class="sheet hidden" role="dialog">
   <div class="sheetBody">
