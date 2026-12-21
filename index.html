@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14213d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="朗讀">
+<title>朗讀 Reader</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============ 書架 HOME ============ -->
+<section id="home" class="view active">
+  <header class="top">
+    <h1>📖 朗讀</h1>
+    <button class="icon" id="openSettings" aria-label="設定">⚙️</button>
+  </header>
+  <button class="big primary" id="addBtn">＋ 加入要讀嘅嘢</button>
+  <div id="banner" class="banner hidden"></div>
+  <div id="bookList"></div>
+  <p class="hint" id="emptyHint">未有書。撳上面「加入」揀檔案、影相、貼上文字或者貼網址。</p>
+</section>
+
+<!-- ============ 加入 ADD ============ -->
+<div id="addSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>加入要讀嘅嘢</h2>
+    <button class="big" id="addFile">📄 揀檔案<small>PDF、Word、EPUB 電子書、TXT、網頁檔</small></button>
+    <button class="big" id="addPhoto">📷 影相讀<small>影低書頁或者文件</small></button>
+    <button class="big" id="addPaste">📋 貼上文字</button>
+    <button class="big" id="addLink">🔗 網址<small>讀網頁文章</small></button>
+    <button class="big ghost" data-close>取消</button>
+  </div>
+</div>
+<input type="file" id="fileInput" accept=".pdf,.txt,.epub,.docx,.htm,.html,.md,application/pdf,text/plain,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+<input type="file" id="photoInput" accept="image/*" multiple hidden>
+
+<div id="pasteSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>貼上文字</h2>
+    <input type="text" id="pasteTitle" placeholder="名稱（可以唔填）">
+    <textarea id="pasteText" rows="10" placeholder="喺度貼上要讀嘅文字"></textarea>
+    <button class="big primary" id="pasteOk">加入</button>
+    <button class="big ghost" data-close>取消</button>
+  </div>
+</div>
+
+<div id="linkSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>讀網頁</h2>
+    <input type="url" id="linkUrl" placeholder="https://..." inputmode="url" autocomplete="off">
+    <button class="big primary" id="linkOk">加入</button>
+    <button class="big ghost" data-close>取消</button>
+  </div>
+</div>
+
+<div id="busy" class="sheet hidden"><div class="sheetBody center"><div class="spinner"></div><p id="busyText">處理緊…</p></div></div>
+
+<!-- ============ 播放 PLAYER ============ -->
+<section id="player" class="view">
+  <header class="top">
+    <button class="icon" id="backHome" aria-label="返回">‹</button>
+    <h1 id="bookTitle" class="ellipsis">—</h1>
+    <button class="icon" id="fontBtn" aria-label="字體大小">Aa</button>
+  </header>
+  <div class="langRow" id="langRow">
+    <button data-group="yue">廣東話</button>
+    <button data-group="eng">English</button>
+    <button data-group="cmn">普通話</button>
+  </div>
+  <div id="engineNote" class="note hidden"></div>
+  <div id="textView" class="textView"></div>
+  <footer class="controls">
+    <div class="progressRow">
+      <span id="progLabel">0%</span>
+      <input type="range" id="progress" min="0" max="0" value="0" aria-label="進度">
+      <span id="timeLeft"></span>
+    </div>
+    <div class="mainBtns">
+      <button class="round" id="prevBtn" aria-label="上一句">⏮</button>
+      <button class="round play" id="playBtn" aria-label="播放">▶</button>
+      <button class="round" id="nextBtn" aria-label="下一句">⏭</button>
+    </div>
+    <div class="subBtns">
+      <button id="speedBtn">速度 1.0x</button>
+      <button id="sleepBtn">定時 關</button>
+      <button id="chapBtn">章節</button>
+    </div>
+    <div id="status" class="status"></div>
+  </footer>
+</section>
+
+<div id="chapSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>章節</h2>
+    <div id="chapList" class="list"></div>
+    <button class="big ghost" data-close>關閉</button>
+  </div>
+</div>
+
+<div id="sleepSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>定時停止</h2>
+    <div class="grid2">
+      <button class="big" data-sleep="0">關</button>
+      <button class="big" data-sleep="15">15 分鐘</button>
+      <button class="big" data-sleep="30">30 分鐘</button>
+      <button class="big" data-sleep="45">45 分鐘</button>
+      <button class="big" data-sleep="60">1 小時</button>
+      <button class="big" data-sleep="90">1.5 小時</button>
+    </div>
+    <button class="big ghost" data-close>取消</button>
+  </div>
+</div>
+
+<!-- ============ 設定 SETTINGS ============ -->
+<section id="settings" class="view">
+  <header class="top">
+    <button class="icon" id="backFromSettings" aria-label="返回">‹</button>
+    <h1>設定</h1>
+    <span></span>
+  </header>
+  <div class="card">
+    <h3>聲音</h3>
+    <label>廣東話<select id="voice_yue"></select></label>
+    <label>English<select id="voice_eng"></select></label>
+    <label>普通話<select id="voice_cmn"></select></label>
+    <label class="check"><input type="checkbox" id="mixEnglish"> 中文書入面嘅英文句子用英文聲讀</label>
+    <label class="check"><input type="checkbox" id="oldMode"> 鎖機時會停？剔呢個，試另一種播放方式</label>
+    <button class="big" id="testVoice">🔊 試聽</button>
+  </div>
+  <div class="card">
+    <h3>字體大小</h3>
+    <div class="grid4">
+      <button data-font="18">細</button><button data-font="22">中</button><button data-font="26">大</button><button data-font="32">特大</button>
+    </div>
+  </div>
+  <div class="card">
+    <h3>儲存</h3>
+    <p id="storageInfo" class="hint">—</p>
+    <button class="big" id="clearAudio">清除已下載嘅聲音</button>
+  </div>
+  <details class="card">
+    <summary>進階：聲音伺服器</summary>
+    <p class="hint">由 Bryan 設定。用佢傳畀你嘅設定連結打開一次就得，唔使自己填。</p>
+    <label>伺服器網址<input type="url" id="serverUrl" placeholder="https://reader-tts.xxx.workers.dev" autocomplete="off"></label>
+    <label>密碼<input type="text" id="serverKey" autocomplete="off"></label>
+    <label class="check"><input type="checkbox" id="forceDevice"> 只用手機內置聲音（唔用伺服器）</label>
+    <button class="big" id="saveServer">儲存並測試</button>
+    <button class="big" id="shareSetup">複製家人設定連結</button>
+    <p id="serverState" class="hint"></p>
+  </details>
+  <p class="hint center">朗讀 Reader v<span id="ver"></span></p>
+</section>
+
+<audio id="audio" preload="auto" playsinline></audio>
+
+<script src="vendor/pdf.min.js"></script>
+<script src="vendor/jszip.min.js"></script>
+<script src="extract.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
