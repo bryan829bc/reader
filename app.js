@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.1.0';
+const VERSION = '2.1.1';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -615,7 +615,7 @@ async function renderHome() {
   }).join('');
   const banner = [];
   if (sessionStorage.getItem('reader.setupOk')) { banner.push('✅ 聲音伺服器設定好咗，可以開始用。'); sessionStorage.removeItem('reader.setupOk'); }
-  if (!useCloud()) banner.push('而家用緊手機內置聲音，鎖機時可能會停。用 Bryan 傳畀你嘅設定連結打開一次，就會用自然人聲。');
+  if (!useCloud()) banner.push('⚠️ 未接駁聲音伺服器：而家讀書係手機內置聲（電腦聲），鎖機可能會停。Bryan 喺 Mac mini 裝好伺服器之後，用佢傳嘅設定連結打開一次，就會變自然人聲。');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios && !navigator.standalone && !localStorage.getItem('reader.iosTip')) banner.push('小貼士：喺 Safari 撳「分享」→「加至主畫面」，以後好似 App 咁用。');
   $('banner').innerHTML = banner.map(esc).join('<br>');
@@ -647,7 +647,7 @@ async function openBook(id) {
 }
 function showEngineNote() {
   const n = $('engineNote');
-  if (!useCloud() || A.forceDeviceThisSession) { n.textContent = '用緊手機內置聲音：鎖機時可能會停。'; n.classList.remove('hidden'); }
+  if (!useCloud() || A.forceDeviceThisSession) { n.textContent = '⚠️ 而家用緊手機內置聲（電腦聲），鎖機可能會停。自然人聲要先接駁 Mac mini 聲音伺服器。'; n.classList.remove('hidden'); }
   else n.classList.add('hidden');
 }
 $('backHome').onclick = () => { if (A.narrator && A.state !== 'idle') { saveProgress(true); } show('home'); renderHome(); };
@@ -790,7 +790,7 @@ const SAMPLES = { yue: '你好，我係你嘅朗讀助手。今日天氣幾好�
 let sampleAudio = null;
 async function playSample(voiceId, group) {
   if (sampleAudio) { sampleAudio.pause(); sampleAudio = null; }
-  if (!useCloud()) { const u = new SpeechSynthesisUtterance(SAMPLES[group]); u.lang = DEVICE_LANG[group]; const v = deviceNarrator.pick(u.lang); if (v) u.voice = v; speechSynthesis.cancel(); speechSynthesis.speak(u); return; }
+  if (!useCloud()) throw new Error('未接駁 Mac mini 聲音伺服器，暫時聽唔到自然人聲');
   const segs = [{ ...voiceSeg(voiceId), text: SAMPLES[group] }];
   const key = await hashKey(JSON.stringify(segs));
   let blob = null;
@@ -814,8 +814,9 @@ $('voiceBtn').onclick = () => {
   const name = { yue: '廣東話', eng: 'English', cmn: '普通話' }[group];
   $('voiceSheetTitle').textContent = `揀${name}聲音`;
   $('voiceList').innerHTML = VOICES[group].map(x => `<div class="voiceRow${x[0] === S.voice[group] ? ' on' : ''}" data-v="${x[0]}">
-      <button class="pick">${esc(voiceLabel(x))}${x[0] === S.voice[group] ? '　✓' : ''}</button><button class="try" aria-label="試聽">▶ 試聽</button></div>`).join('');
-  $('voiceNote').textContent = useCloud() ? '' : '未接駁聲音伺服器：而家試聽係手機內置聲音。';
+      <button class="pick">${esc(voiceLabel(x))}${x[0] === S.voice[group] ? '　✓' : ''}</button><button class="try" aria-label="試聽"${useCloud() ? '' : ' disabled'}>${useCloud() ? '▶ 試聽' : '未接駁'}</button></div>`).join('');
+  $('voiceNote').textContent = useCloud() ? '' : '⚠️ 未接駁 Mac mini 聲音伺服器。而家讀書用緊 iPhone 內置聲（電腦聲），呢度嘅自然人聲要接駁咗先用到。';
+  $('voiceNote').className = useCloud() ? 'hint' : 'banner';
   $('voiceList').querySelectorAll('.voiceRow').forEach(row => {
     const v = row.dataset.v;
     row.querySelector('.try').onclick = async () => { try { await playSample(v, group); } catch (e) { alert('試聽失敗：' + e.message); } };
