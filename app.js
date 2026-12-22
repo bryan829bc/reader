@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.2.0';
+const VERSION = '2.4.0';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -23,10 +23,10 @@ const VARIANTS = { low: '-12Hz' };
 function voiceSeg(id) { const [voice, v] = String(id).split('~'); return v && VARIANTS[v] ? { voice, pitch: VARIANTS[v] } : { voice }; }
 const voiceLabel = x => `${x[2] === 'f' ? '♀ 女聲' : '♂ 男聲'}　${x[1]}（${x[3]}）`;
 const DEVICE_LANG = { yue: 'zh-HK', eng: 'en-GB', cmn: 'zh-CN' };
-const SPEEDS = [0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0];
+const SPEEDS = [0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5, 3.0];
 
 /* ====================== settings ====================== */
-const DEFAULTS = { server: '', key: '', forceDevice: false, mixEnglish: true, font: 22, rate: 1.0,
+const DEFAULTS = { server: '', key: '', forceDevice: false, mixEnglish: true, font: 22, face: 'serif', lh: 'std', theme: 'dark', rate: 1.0,
   voice: { yue: 'zh-HK-HiuMaanNeural', eng: 'en-GB-SoniaNeural', cmn: 'zh-CN-XiaoxiaoNeural' } };
 function loadSettings() {
   try { const s = JSON.parse(localStorage.getItem('reader.settings') || '{}'); return { ...DEFAULTS, ...s, voice: { ...DEFAULTS.voice, ...(s.voice || {}) } }; }
@@ -34,7 +34,7 @@ function loadSettings() {
 }
 const S = loadSettings();
 for (const g of Object.keys(VOICES)) if (!VOICES[g].some(x => x[0] === S.voice[g])) S.voice[g] = DEFAULTS.voice[g];
-function saveSettings() { localStorage.setItem('reader.settings', JSON.stringify(S)); }
+function saveSettings() { localStorage.setItem('reader.settings', JSON.stringify(S)); if (window.Sync) Sync.prefsChanged(); }
 const useCloud = () => !!(S.server && S.key && !S.forceDevice);
 
 // One-time setup link from Bryan: .../#setup=<base64url {"u":server,"k":key}>
@@ -72,6 +72,7 @@ async function serverAlive() {
   try {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000);
     const r = await fetch(S.server + '/health', { signal: ctl.signal, cache: 'no-store' }); clearTimeout(t);
+    if (r.ok) { try { const j = await r.clone().json(); A.serverVer = j.version || ''; A.serverTimes = !!j.times; A.serverWords = !!j.words; A.serverPrepare = !!j.prepare; A.serverAccounts = !!j.accounts; if (j.accounts) localStorage.setItem('reader.hasAccounts', '1'); } catch (e) { } }
     return r.ok;
   } catch (e) { return false; }
 }
@@ -84,6 +85,7 @@ function fmtDur(sec) {
   sec = Math.max(0, Math.round(sec)); const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
   return h ? `${h} 小時 ${m} 分` : `${Math.max(1, m)} 分鐘`;
 }
+function fmtWait(sec) { sec = Math.max(0, Math.round(sec)); if (sec < 90) return '1 分鐘內'; const m = Math.round(sec / 60); return m < 60 ? `${m} 分鐘` : `${Math.floor(m / 60)} 小時 ${m % 60} 分鐘`; }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 async function hashKey(str) {
   if (crypto.subtle) {
@@ -93,7 +95,7 @@ async function hashKey(str) {
   let h = 2166136261; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
   return 'f' + (h >>> 0).toString(16) + str.length;
 }
-function status(msg, err) { const el = $('status'); el.textContent = msg || ''; el.classList.toggle('err', !!err); }
+function status(msg, err) { const el = $('status'); el.textContent = msg || ''; el.classList.toggle('err', !!err); el.classList.toggle('empty', !msg); }
 
 /* ====================== storage (IndexedDB) ====================== */
 const DB = {
@@ -148,6 +150,8 @@ function spoken(t) {
     .replace(/\s+/g, ' ').trim();
 }
 function voiceFor(t, group) {
+  const cj = (t.match(CJK_G) || []).length, la = (t.match(LAT_G) || []).length;
+  if (group === 'eng' && cj >= 2 && cj * 3 > la) return S.voice[(A.book && A.book.textGroup === 'cmn') ? 'cmn' : 'yue'];   // Chinese sentence in an English book
   if (S.mixEnglish) {
     const cjk = (t.match(CJK_G) || []).length, lat = (t.match(LAT_G) || []).length;
     if (group !== 'eng' && cjk === 0 && lat >= 6) return S.voice.eng;
@@ -173,9 +177,9 @@ const AHEAD_SECS = 60 * 60;            // keep up to an hour ready while listeni
 const SEG_MAX_SECS = 4 * 3600;         // longest single file handed to the player
 const WORKERS = 2;
 
-function buildPlan(sentences, group) {
+function buildPlan(sentences, group, chapters) {
   const plan = [];
-  const chapterStarts = new Set(((A.book && A.book.chapters) || []).map(c => c.i));
+  const chapterStarts = new Set((chapters || (A.book && A.book.chapters) || []).map(c => c.i));
   let cur = null;
   const flush = () => { if (cur) { cur.total = cur.est.reduce((a, b) => a + b, 0) || 1; plan.push(cur); } cur = null; };
   for (let i = 0; i < sentences.length; i++) {
@@ -183,15 +187,55 @@ function buildPlan(sentences, group) {
     const cjk = (sp.match(CJK_G) || []).length;
     const maxChars = cjk > sp.length * 0.3 ? 300 : 700;
     if (cur && (chapterStarts.has(i) || cur.secs + e > 70 || cur.chars + sp.length > maxChars || cur.voices.size > 30)) flush();
-    if (!cur) cur = { from: i, to: i, segs: [], est: [], secs: 0, chars: 0, voices: new Set() };
+    if (!cur) cur = { from: i, to: i, segs: [], sidx: [], est: [], secs: 0, chars: 0, voices: new Set() };
     const v = voiceFor(t, group);
-    if (sp) segs_push(cur, { ...voiceSeg(v), text: sp, pause: (sentences[i].p || sentences[i].h) && i > cur.from ? 350 : 0 });
+    if (sp) { segs_push(cur, { ...voiceSeg(v), text: sp, pause: (sentences[i].p || sentences[i].h) && i > cur.from ? 350 : 0 }); cur.sidx.push(i - cur.from); }
     cur.voices.add(v); cur.est.push(e); cur.secs += e; cur.chars += sp.length; cur.to = i + 1;
   }
   flush();
   return plan;
 }
 function segs_push(c, s) { c.segs.push(s); }
+function sentenceAfterSecs(i, secs) {
+  let t = 0, j = i;
+  if (secs < 0) { while (j > 0 && t < -secs) { j--; t += estSecs(A.sentences[j].t); } }
+  else { while (j < A.sentences.length - 1 && t < secs) { t += estSecs(A.sentences[j].t); j++; } }
+  return j;
+}
+// Start time (seconds inside its part) of each sentence. Real times come from the voice server;
+// sentences it gave no time for are placed between known ones by their estimated length.
+function setTimes(c, header) {
+  c.times = null;
+  if (!header || !c.dur) return;
+  const raw = String(header).split(','), known = new Array(c.est.length).fill(null);
+  c.sidx.forEach((k, n) => { const v = parseFloat(raw[n]); if (isFinite(v) && v >= 0 && v <= c.dur + 1) known[k] = v; });
+  if (!known.some(v => v !== null)) return;
+  known[0] = known[0] === null ? 0 : known[0];
+  const out = known.slice(), n = out.length;
+  let a = 0;
+  while (a < n) {
+    let b = a + 1; while (b < n && out[b] === null) b++;
+    const tb = b < n ? out[b] : c.dur, ta = out[a];
+    let tot = 0; for (let k = a; k < b; k++) tot += c.est[k];
+    let acc = 0; for (let k = a + 1; k < b; k++) { acc += c.est[k - 1]; out[k] = ta + (tb - ta) * acc / (tot || 1); }
+    a = b;
+  }
+  for (let k = 1; k < n; k++) if (out[k] < out[k - 1]) out[k] = out[k - 1];
+  c.times = out;
+}
+// word times: c.words[k] = [[offset in spoken text, length, seconds in part], ...] for sentence k of the part
+function setWords(c, list) {
+  c.words = null;
+  if (!Array.isArray(list) || !list.length) return;
+  const out = c.est.map(() => []);
+  for (const w of list) { const k = c.sidx[w[0]]; if (k != null && out[k]) out[k].push([w[1], w[2], w[3]]); }
+  c.words = out;
+}
+function sentStart(c, k) {
+  if (c.times) return c.times[Math.min(k, c.times.length - 1)];
+  let acc = 0; for (let j = 0; j < k; j++) acc += c.est[j];
+  return (c.t1 - c.t0) * acc / c.total;
+}
 
 class CloudNarrator {
   constructor() { this.session = 0; this.bound = false; this.plan = null; this.planSig = ''; }
@@ -199,7 +243,7 @@ class CloudNarrator {
     if (this.bound) return; this.bound = true;
     audio.addEventListener('timeupdate', () => this.onTime());
     audio.addEventListener('ended', () => this.onEnded());
-    audio.addEventListener('playing', () => { audio.playbackRate = S.rate; if (A.narrator === this && !this.waiting) setState('playing'); });
+    audio.addEventListener('playing', () => { audio.playbackRate = S.rate; if (A.narrator === this && !this.waiting) setState('playing'); this.wordLoop(); });
     audio.addEventListener('pause', () => { if (A.narrator === this && A.state === 'playing' && !this.switching && !audio.ended) setState('paused'); });
     audio.addEventListener('loadedmetadata', () => this.onMeta());
     document.addEventListener('visibilitychange', () => { if (A.narrator === this && A.state === 'playing') this.extend(true); });
@@ -216,7 +260,7 @@ class CloudNarrator {
     if (c.blob !== undefined) return true;
     const k = await this.keyOf(c);
     if (k === null) { c.blob = null; c.dur = 0; return true; }
-    try { const hit = await DB.get('audio', k); if (hit && hit.blob) { c.blob = hit.blob; c.dur = hit.blob.size / BYTES_PER_SEC; return true; } } catch (e) { }
+    try { const hit = await DB.get('audio', k); if (hit && hit.blob) { c.blob = hit.blob; c.dur = hit.blob.size / BYTES_PER_SEC; setTimes(c, hit.times); setWords(c, hit.words); return true; } } catch (e) { }
     return false;
   }
   ready(c) { return c.blob !== undefined; }
@@ -238,7 +282,14 @@ class CloudNarrator {
         const blob = new Blob([await r.arrayBuffer()], { type: 'audio/mpeg' });
         if (blob.size > 200) {
           c.blob = blob; c.dur = blob.size / BYTES_PER_SEC;
-          DB.put('audio', { k: c.key, blob, t: Date.now(), size: blob.size }).catch(() => { });
+          const times = r.headers.get('X-Times') || '';
+          setTimes(c, times);
+          let words = null;
+          const sk = r.headers.get('X-Key');
+          if (sk && A.serverWords) { try { const wr = await fetch(S.server + '/words/' + sk, { headers: { 'X-Reader-Key': S.key } }); if (wr.ok) words = await wr.json(); } catch (e) { } }
+          setWords(c, words);
+          DB.put('audio', { k: c.key, blob, t: Date.now(), size: blob.size, times, words }).catch(() => { });
+          this.made = (this.made || 0) + c.secs;
           return;
         }
       }
@@ -280,6 +331,7 @@ class CloudNarrator {
     const p = audio.play(); if (p && p.catch) p.catch(() => { });
     setState('loading'); status('準備緊聲音…');
     A.cur = idx;
+    this.prepareOnMac();
     const ci = this.chunkOf(idx);
     (async () => {
       // use saved parts straight away if they are there
@@ -323,15 +375,14 @@ class CloudNarrator {
     if (isFinite(audio.duration) && audio.duration > 1 && Math.abs(audio.duration - s.dur) / s.dur > 0.02) s.scale = audio.duration / s.dur;
     if (s.startAt && Math.abs(audio.currentTime - s.startAt * s.scale) > 0.5) { try { audio.currentTime = s.startAt * s.scale; } catch (e) { } }
   }
-  timeOfSentence(c, idx) { let acc = 0; for (let k = 0; k < Math.max(0, idx - c.from); k++) acc += c.est[k]; return c.t0 + (c.t1 - c.t0) * acc / c.total; }
+  timeOfSentence(c, idx) { return c.t0 + sentStart(c, Math.max(0, idx - c.from)); }
   locate() {
     const s = this.seg; if (!s || this.waiting) return null;
     const ct = audio.currentTime / s.scale;
     let c = s.chunks[0]; for (const x of s.chunks) { if (x.t0 <= ct + 0.01) c = x; else break; }
-    const d = c.t1 - c.t0, target = d > 0 ? (ct - c.t0) / d * c.total : 0;
-    let acc = 0;
-    for (let k = 0; k < c.est.length; k++) { acc += c.est[k]; if (target < acc - 0.05) return { c, idx: c.from + k, ct }; }
-    return { c, idx: c.to - 1, ct };
+    const rel = ct - c.t0 + 0.12;
+    let k = 0; for (let j = 1; j < c.est.length; j++) { if (sentStart(c, j) <= rel) k = j; else break; }
+    return { c, idx: c.from + k, ct };
   }
   onTime() {
     if (A.narrator !== this || A.state === 'idle') return;
@@ -340,6 +391,26 @@ class CloudNarrator {
     if (loc.idx !== A.cur) onSentence(loc.idx); else checkSleep();
     // while on screen, make the file longer when more parts have arrived
     if (Date.now() - (this.lastExtend || 0) > 20000 && this.seg && this.seg.dur - loc.ct < 600) this.extend(false);
+  }
+  // word by word highlight while the app is on screen
+  wordLoop() {
+    if (this.looping) return; this.looping = true;
+    let last = 0;
+    const tick = now => {
+      if (A.narrator !== this || audio.paused || A.state === 'idle') { this.looping = false; return; }
+      if (now - last > 90 && document.visibilityState === 'visible') {
+        last = now;
+        const loc = this.locate();
+        if (loc && loc.c.words) {
+          if (loc.idx !== A.cur) onSentence(loc.idx);
+          const k = loc.idx - loc.c.from, rel = loc.ct - loc.c.t0 + 0.05, ws = loc.c.words[k] || [];
+          let n = -1; for (let j = 0; j < ws.length; j++) { if (ws[j][2] <= rel) n = j; else break; }
+          markWord(loc.idx, ws, n);
+        }
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   }
   // rebuild the long file so it includes newly ready parts, keeping the position
   extend(force) {
@@ -397,6 +468,28 @@ class CloudNarrator {
     this.seg = null; this.waiting = false;
   }
 
+  // Ask the Mac to make every part of this book in the background (keeps going while the phone is locked).
+  async prepareOnMac(book, sentences) {
+    if (!A.serverPrepare || !useCloud()) return null;
+    try {
+      const b = book || A.book, plan = book ? buildPlan(sentences, b.group, b.chapters) : this.ensurePlan();
+      const job = 'b' + (await hashKey(b.id + '|' + JSON.stringify(plan.map(c => c.segs)))).slice(0, 24);
+      const r = await fetch(S.server + '/prepare', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key },
+        body: JSON.stringify({ job, parts: plan.filter(c => c.segs.length).map(c => c.segs) }) });
+      if (!book) this.job = job;
+      return r.ok ? await r.json() : null;
+    } catch (e) { return null; }
+  }
+  /* ---- skip back / forward by seconds ---- */
+  skip(secs) {
+    const s = this.seg;
+    if (s && !this.waiting) {
+      const t = audio.currentTime + secs * s.scale;
+      if (t >= 0 && t < audio.duration - 0.5) { try { audio.currentTime = t; } catch (e) { } this.onTime(); return; }
+    }
+    jumpTo(sentenceAfterSecs(A.cur, secs));
+  }
+
   /* ---- download the whole book (plays offline, no Mac needed afterwards) ---- */
   async download() {
     this.ensurePlan();
@@ -404,7 +497,13 @@ class CloudNarrator {
     for (const c of plan) await this.loadCached(c);
     let done = plan.filter(c => this.ready(c)).length;
     if (done === plan.length) { this.updateDownloadInfo(); return; }
-    this.downloading = true; this.updateDownloadInfo();
+    this.downloading = true;
+    this.prepareOnMac();
+    this.dl = { t0: Date.now(), secs0: plan.filter(c => this.ready(c)).reduce((a, c) => a + c.secs, 0), total: plan.reduce((a, c) => a + c.secs, 0) };
+    this.updateDownloadInfo();
+    let lock = null; try { if (navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (e) { }
+    const relock = async () => { if (this.downloading && document.visibilityState === 'visible') { try { lock = await navigator.wakeLock.request('screen'); } catch (e) { } } };
+    document.addEventListener('visibilitychange', relock);
     let i = 0, failed = null;
     const worker = async () => {
       while (this.downloading && i < plan.length && !failed) {
@@ -415,19 +514,34 @@ class CloudNarrator {
       }
     };
     await Promise.all([worker(), worker()]);
+    document.removeEventListener('visibilitychange', relock); try { lock && lock.release(); } catch (e) { }
     this.downloading = false; this.updateDownloadInfo();
     if (failed) status('下載停咗：' + failed.message, true);
     else if (A.book) { A.book.downloaded = 1; saveProgress(true); }
   }
   progressOf() {
     if (!this.plan) return null;
-    const n = this.plan.length, r = this.plan.filter(c => this.ready(c)).length;
-    return { n, r, pct: n ? Math.floor(100 * r / n) : 0 };
+    const n = this.plan.length, done = this.plan.filter(c => this.ready(c));
+    const total = this.plan.reduce((a, c) => a + c.secs, 0), have = done.reduce((a, c) => a + c.secs, 0);
+    let eta = null;
+    if (this.downloading && this.dl) {
+      const spent = (Date.now() - this.dl.t0) / 1000, made = have - this.dl.secs0;
+      if (made > 60 && spent > 8) eta = (total - have) * spent / made;
+    }
+    return { n, r: done.length, pct: total ? Math.floor(100 * have / total) : 0, total, have, eta };
   }
   updateDownloadInfo() {
     const el = $('dlInfo'); if (!el) return;
     const p = this.progressOf(); if (!p) return;
-    el.textContent = this.downloading ? `下載緊… ${p.pct}%（${p.r}/${p.n} 段）` : p.r === p.n ? '✅ 成本書已經下載好，冇網、冇 Mac 都聽得。' : `已經準備好 ${p.pct}%`;
+    const mb = Math.max(1, Math.round(p.total * BYTES_PER_SEC / 1e6));
+    const bar = `<progress max="100" value="${p.pct}"></progress>`;
+    let msg;
+    if (p.r === p.n) msg = `✅ 成本書已經下載好（${fmtDur(p.total)} 聲，${mb} MB）。冇網、冇 Mac 都聽得。`;
+    else if (this.downloading) msg = `下載緊… ${p.pct}%　${p.eta == null ? '計緊要等幾耐…' : '大約仲要 ' + fmtWait(p.eta)}<br>${bar}<br><small>下載期間保持呢個畫面開住、唔好鎖機，會快啲。</small>`;
+    else msg = `成本書大約 ${fmtDur(p.total)} 聲，${mb} MB，已經準備好 ${p.pct}%。<br>用 Wi-Fi 一般要幾分鐘至半個鐘（書越長越耐），撳「開始下載」之後會顯示仲要等幾耐。`;
+    el.innerHTML = msg;
+    const pb = $('dlStart'); if (pb) pb.textContent = this.downloading ? '⬇️ 下載緊…' : p.r === p.n ? '✅ 已下載' : p.pct > 0 ? '⬇️ 繼續下載' : '⬇️ 開始下載';
+    if (this.downloading && A.state !== 'playing' && document.querySelector('#dlSheet.hidden')) status(`下載緊 ${p.pct}%${p.eta == null ? '' : '，大約仲要 ' + fmtWait(p.eta)}`);
   }
 }
 
@@ -558,8 +672,10 @@ if ('mediaSession' in navigator) {
   set('play', () => { if (A.state !== 'playing') play(); });
   set('pause', () => { if (A.state === 'playing' || A.state === 'loading') A.narrator.pause(); });
   set('stop', () => { if (A.narrator) A.narrator.pause(); });
-  set('previoustrack', () => jumpTo(A.cur - 1));
-  set('nexttrack', () => jumpTo(A.cur + 1));
+  set('seekbackward', () => skip(-15));
+  set('seekforward', () => skip(15));
+  set('previoustrack', () => skip(-15));
+  set('nexttrack', () => skip(15));
 }
 try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { }   // iPhone: play even with silent switch on
 
@@ -584,6 +700,25 @@ function renderText(center) {
   if (mb) mb.onclick = e => { e.stopPropagation(); renderText(Math.max(0, winStart - 100 + WIN_BEFORE)); };
   if (ma) ma.onclick = e => { e.stopPropagation(); renderText(Math.min(ss.length - 1, winEnd + 60)); };
 }
+// split the sentence being read into words (once) and light up word n
+let wordEl = null;
+function markWord(i, ws, n) {
+  const el = $('textView').querySelector(`.s[data-i="${i}"]`); if (!el) return;
+  if (el.dataset.words !== String(ws.length)) {
+    const t = A.sentences[i].t, sp = spoken(t);
+    let html = '', cur = 0;
+    ws.forEach((w, j) => {
+      const word = sp.substr(w[0], w[1]); const at = word ? t.indexOf(word, cur) : -1;
+      if (at < 0 || at - cur > 60) return;
+      html += esc(t.slice(cur, at)) + `<span class="w" data-w="${j}">${esc(word)}</span>`; cur = at + word.length;
+    });
+    el.innerHTML = html + esc(t.slice(cur)); el.dataset.words = String(ws.length);
+  }
+  const w = n >= 0 ? el.querySelector(`.w[data-w="${n}"]`) : null;
+  if (wordEl && wordEl !== w) wordEl.classList.remove('on');
+  if (w) w.classList.add('on');
+  wordEl = w;
+}
 let lastHl = null;
 function highlight(i) {
   if (i < winStart + 10 && winStart > 0 || i > winEnd - 40 && winEnd < A.sentences.length || !$('textView').querySelector(`.s[data-i="${i}"]`)) renderText(i);
@@ -592,17 +727,30 @@ function highlight(i) {
   $('textView').querySelectorAll('.s.cur').forEach(x => x !== el && x.classList.remove('cur'));
   if (el) {
     el.classList.add('cur'); el.classList.remove('done');
-    if (Date.now() - A.userScrollAt > 6000 && document.visibilityState === 'visible') el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (A.follow && document.visibilityState === 'visible') scrollToCur(el, true);
+    else if (!A.follow) $('followBtn').classList.remove('hidden');
   }
   lastHl = el;
 }
+// keep the sentence being read in the middle of the screen
+function scrollToCur(el, smooth) {
+  el = el || $('textView').querySelector('.s.cur'); if (!el) return;
+  const tv = $('textView'), r = el.getBoundingClientRect(), tr = tv.getBoundingClientRect();
+  const y = tv.scrollTop + (r.top - tr.top) - tv.clientHeight / 2 + r.height / 2;
+  A.autoScrollAt = Date.now();
+  tv.scrollTo({ top: Math.max(0, y), behavior: smooth ? 'smooth' : 'auto' });
+}
+function follow() { A.follow = true; $('followBtn').classList.add('hidden'); if (!$('textView').querySelector(`.s[data-i="${A.cur}"]`)) renderText(A.cur); highlight(A.cur); scrollToCur(null, false); }
+A.follow = true;
+$('followBtn').onclick = follow;
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && A.book && A.follow) setTimeout(() => { highlight(A.cur); scrollToCur(null, false); }, 50); });
 $('textView').addEventListener('click', e => {
   const s = e.target.closest('.s'); if (!s) return;
-  const i = +s.dataset.i;
+  const i = +s.dataset.i; A.follow = true; $('followBtn').classList.add('hidden');
   if (A.state === 'idle' || A.state === 'paused') { onSentence(i); if (A.state === 'paused') { A.narrator.stop(); } play(); }
   else jumpTo(i);
 });
-['touchmove', 'wheel'].forEach(ev => $('textView').addEventListener(ev, () => A.userScrollAt = Date.now(), { passive: true }));
+['touchmove', 'wheel'].forEach(ev => $('textView').addEventListener(ev, () => { A.userScrollAt = Date.now(); if (A.state === 'playing' || A.state === 'loading') { A.follow = false; $('followBtn').classList.remove('hidden'); } }, { passive: true }));
 
 function currentChapter() { const ch = (A.book && A.book.chapters) || []; let c = null; for (const x of ch) { if (x.i <= A.cur) c = x; else break; } return c; }
 function updateProgress() {
@@ -621,8 +769,10 @@ $('progress').addEventListener('change', e => jumpTo(+e.target.value));
 async function saveProgress(force) {
   if (!A.book) return;
   const now = Date.now(); if (!force && now - A.lastSave < 4000) return; A.lastSave = now;
-  A.book.pos = A.cur; A.book.last = now;
+  if (A.book.pos === A.cur && A.book.group === A.book._savedGroup) return;   // nothing moved: keep the time, so another phone's newer place wins
+  A.book.pos = A.cur; A.book.last = now; A.book._savedGroup = A.book.group;
   try { await DB.put('books', A.book); } catch (e) { }
+  if (window.Sync) Sync.pushPos(A.book, force && A.state !== 'playing');
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveProgress(true); });
 window.addEventListener('pagehide', () => saveProgress(true));
@@ -635,12 +785,15 @@ document.querySelectorAll('.sheet').forEach(sh => sh.addEventListener('click', e
 function busy(msg) { if (msg) { $('busyText').textContent = msg; sheet('busy', true); } else sheet('busy', false); }
 
 async function renderHome() {
-  const books = (await DB.all('books')).sort((a, b) => (b.last || b.added) - (a.last || a.added));
+  const me = Acct.get();
+  const books = (await DB.all('books')).filter(b => me ? b.owner === me.id : !b.owner).sort((a, b) => (b.last || b.added) - (a.last || a.added));
+  $('whoBtn').classList.toggle('hidden', !me); if (me) $('whoBtn').textContent = `👤 ${me.name} · 轉人`;
+  $('changePin').classList.toggle('hidden', !me);
   $('emptyHint').classList.toggle('hidden', books.length > 0);
   $('bookList').innerHTML = books.map(b => {
     const pct = b.count > 1 ? Math.floor(100 * (b.pos || 0) / (b.count - 1)) : 0;
     return `<div class="bookCard" data-id="${esc(b.id)}"><div class="info"><div class="t">${esc(b.title)}</div>
-      <div class="m">${{ yue: '廣東話', eng: 'English', cmn: '普通話' }[b.group] || ''} · 讀到 ${pct}% · ${fmtDate(b.last || b.added)}</div>
+      <div class="m">${{ yue: '廣東話', eng: 'English', cmn: '普通話' }[b.group] || ''} · 讀到 ${pct}% · ${fmtDate(b.last || b.added)}${b.remoteOnly ? ' · ☁️' : ''}${b.downloaded ? ' · ⬇️' : ''}</div>
       <div class="bar"><i style="width:${pct}%"></i></div></div><button class="del" data-del="${esc(b.id)}" aria-label="刪除">🗑</button></div>`;
   }).join('');
   const banner = [];
@@ -649,6 +802,7 @@ async function renderHome() {
   if (!useCloud()) banner.push('⚠️ 未接駁聲音伺服器：而家讀書係手機內置聲（電腦聲），鎖機可能會停。Bryan 喺 Mac mini 裝好伺服器之後，用佢傳嘅設定連結打開一次，就會變自然人聲。');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios && !navigator.standalone && !localStorage.getItem('reader.iosTip')) banner.push('小貼士：喺 Safari 撳「分享」→「加至主畫面」，以後好似 App 咁用。');
+  if (useCloud() && !A.serverDown && A.serverVer && !A.serverTimes && !localStorage.getItem('reader.macTipSeen')) banner.push('💡 部 Mac mini 嘅聲音伺服器係舊版：讀緊邊句嘅 highlight 只會大約跟住。喺 Mac「終端機」再貼一次安裝指令，就會準確跟住讀（設定連結唔使換）。');
   if (banner.length) banner.push(`（版本 ${VERSION}）`);
   $('banner').innerHTML = banner.map(esc).join('<br>') + (!useCloud() || A.serverDown ? '<button class="big primary" id="pasteSetupBtn">📋 貼上設定連結</button>' : '');
   $('banner').classList.toggle('hidden', !banner.length && !A.serverDown);
@@ -658,22 +812,33 @@ $('bookList').addEventListener('click', async e => {
   const del = e.target.closest('[data-del]');
   if (del) {
     const id = del.dataset.del; const b = await DB.get('books', id);
-    if (confirm(`刪除「${b ? b.title : ''}」？`)) { await DB.del('books', id); await DB.del('texts', id); renderHome(); }
+    if (confirm(`刪除「${b ? b.title : ''}」？`)) { await DB.del('books', id); await DB.del('texts', id); Sync.remove(id); renderHome(); }
     return;
   }
   const card = e.target.closest('.bookCard'); if (card) openBook(card.dataset.id);
 });
 
 async function openBook(id) {
-  const meta = await DB.get('books', id), text = await DB.get('texts', id);
+  const meta = await DB.get('books', id); let text = await DB.get('texts', id);
+  if (meta && !text && meta.remoteOnly) {
+    busy('由 Mac mini 攞緊本書…');
+    const r = await api('/lib/' + id, { timeout: 60000 }); busy();
+    if (!r.ok) { alert('攞唔到本書：連唔到 Mac mini。'); return; }
+    text = { id, sentences: r.j.sentences }; await DB.put('texts', text);
+    delete meta.remoteOnly; await DB.put('books', meta);
+  }
   if (!meta || !text) { alert('搵唔到呢本書'); return; }
   if (A.narrator) A.narrator.stop();
   A.book = meta; A.sentences = text.sentences; A.cur = Math.min(meta.pos || 0, A.sentences.length - 1); A.state = 'idle'; A.narrator = null; A._estRest = 0;
-  A.forceDeviceThisSession = false;
+  A.forceDeviceThisSession = false; A.follow = true; $('followBtn').classList.add('hidden');
+  meta.textGroup = Extract.guessGroup(A.sentences);
+  meta._savedGroup = meta.group;
+  let langNote = '';
+  if (meta.group === 'eng' && meta.textGroup !== 'eng') { meta.group = meta.textGroup; langNote = `呢本書主要係中文，已經自動轉咗做${meta.group === 'cmn' ? '國語' : '廣東話'}。`; DB.put('books', meta).catch(() => { }); }
   $('bookTitle').textContent = meta.title;
   document.querySelectorAll('#langRow button').forEach(b => b.classList.toggle('on', b.dataset.group === meta.group));
   renderText(A.cur); highlight(A.cur); updateProgress(); setState('idle'); showEngineNote();
-  status(A.cur > 0 ? '撳 ▶ 由上次讀到嘅地方繼續' : '撳 ▶ 開始朗讀');
+  status(langNote || (A.cur > 0 ? '撳 ▶ 由上次讀到嘅地方繼續' : '撳 ▶ 開始朗讀'));
   $('chapBtn').classList.toggle('hidden', (meta.chapters || []).length < 2);
   show('player');
   mediaMeta(true);
@@ -686,10 +851,15 @@ function showEngineNote() {
   }
   else n.classList.add('hidden');
 }
-$('backHome').onclick = () => { if (A.narrator && A.state !== 'idle') { saveProgress(true); } show('home'); renderHome(); };
+$('backHome').onclick = () => { if (A.book) saveProgress(true); show('home'); renderHome(); };
 $('playBtn').onclick = play;
-$('prevBtn').onclick = () => jumpTo(A.cur - 1);
-$('nextBtn').onclick = () => jumpTo(A.cur + 1);
+function skip(secs) {
+  if (!A.book) return;
+  if (A.narrator === cloudNarrator && A.state !== 'idle') cloudNarrator.skip(secs);
+  else jumpTo(sentenceAfterSecs(A.cur, secs));
+}
+$('prevBtn').onclick = () => skip(-15);
+$('nextBtn').onclick = () => skip(15);
 document.querySelectorAll('#langRow button').forEach(b => b.onclick = async () => {
   if (!A.book || A.book.group === b.dataset.group) return;
   A.book.group = b.dataset.group;
@@ -716,17 +886,35 @@ $('chapBtn').onclick = () => {
   sheet('chapSheet', true);
   const on = $('chapList').querySelector('.primary'); on && on.scrollIntoView({ block: 'center' });
 };
-function applyFont() { document.documentElement.style.setProperty('--fs', S.font + 'px'); document.querySelectorAll('[data-font]').forEach(b => b.classList.toggle('on', +b.dataset.font === S.font)); }
-$('fontBtn').onclick = () => { const f = [18, 22, 26, 32]; S.font = f[(f.indexOf(S.font) + 1) % f.length] || 22; saveSettings(); applyFont(); };
+function applyFont() {
+  const de = document.documentElement;
+  de.style.setProperty('--fs', S.font + 'px');
+  de.dataset.face = S.face || 'serif'; de.dataset.lh = S.lh || 'std'; de.dataset.theme = S.theme || 'dark';
+  document.querySelectorAll('[data-font]').forEach(b => b.classList.toggle('on', +b.dataset.font === S.font));
+  document.querySelectorAll('[data-fs]').forEach(b => b.classList.toggle('on', +b.dataset.fs === S.font));
+  document.querySelectorAll('[data-face]').forEach(b => b.classList.toggle('on', b.dataset.face === de.dataset.face));
+  document.querySelectorAll('[data-lh]').forEach(b => b.classList.toggle('on', b.dataset.lh === de.dataset.lh));
+  document.querySelectorAll('[data-theme]').forEach(b => b.classList.toggle('on', b.dataset.theme === de.dataset.theme));
+}
+$('fontBtn').onclick = () => { applyFont(); sheet('fontSheet', true); };
+const readingSet = (k, v) => { S[k] = v; saveSettings(); applyFont(); if (A.follow) setTimeout(() => scrollToCur(null, false), 50); };
+document.querySelectorAll('[data-fs]').forEach(b => b.onclick = () => readingSet('font', +b.dataset.fs));
+document.querySelectorAll('[data-face]').forEach(b => b.onclick = () => readingSet('face', b.dataset.face));
+document.querySelectorAll('[data-lh]').forEach(b => b.onclick = () => readingSet('lh', b.dataset.lh));
+document.querySelectorAll('[data-theme]').forEach(b => b.onclick = () => readingSet('theme', b.dataset.theme));
 
 /* ====================== adding things ====================== */
 async function saveNewBook(book, source) {
   if (!book.sentences.length) { alert('搵唔到可以讀嘅文字。如果係掃描本或者相片，試下「影相讀」。'); return; }
   const id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const me = Acct.get();
   const meta = { id, title: book.title, kind: book.kind, group: book.group, chapters: book.chapters, count: book.sentences.length, chars: book.chars, pos: 0, added: Date.now(), last: Date.now(), source: source || '' };
+  if (me) meta.owner = me.id;
   await DB.put('texts', { id, sentences: book.sentences });
   await DB.put('books', meta);
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
+  Sync.upload(meta);
+  cloudNarrator.prepareOnMac(meta, book.sentences);
   await openBook(id);
 }
 $('addBtn').onclick = () => sheet('addSheet', true);
@@ -922,8 +1110,177 @@ if (useCloud()) (async () => {
     } catch (e) { }
   }
   A.serverDown = useCloud() && !ok;
-  renderHome(); showEngineNote();
+  if (A.serverAccounts && !Acct.get()) showWho(); else { renderHome(); Sync.full(); }
+  showEngineNote();
 })();
+
+/* ====================== family accounts + sync ======================
+   Each person picks their name and types their own 4-digit PIN. Their books and where they are
+   reading are kept on the Mac mini, so any phone shows the same shelf once they log in.
+   The phone keeps its own copy, so books still open (and downloaded ones still play) when the Mac is off. */
+const Acct = {
+  get() { try { return JSON.parse(localStorage.getItem('reader.account') || 'null'); } catch (e) { return null; } },
+  set(a) { localStorage.setItem('reader.account', JSON.stringify(a)); },
+  clear() { localStorage.removeItem('reader.account'); },
+};
+const hasAccounts = () => localStorage.getItem('reader.hasAccounts') === '1';
+async function api(path, opts = {}) {
+  const a = Acct.get();
+  const headers = { 'X-Reader-Key': S.key };
+  if (a && a.token) headers['X-User-Token'] = a.token;
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), opts.timeout || 20000);
+  try {
+    const r = await fetch(S.server + path, { method: opts.method || 'GET', body: opts.body, headers, signal: ctl.signal, cache: 'no-store' });
+    let j = null; try { j = await r.json(); } catch (e) { }
+    if (r.status === 401 && j && j.error === 'login' && a) { Acct.clear(); showWho('請再入一次你嘅密碼。'); }
+    return { ok: r.ok, status: r.status, j };
+  } catch (e) { return { ok: false, status: 0, j: null }; }
+  finally { clearTimeout(tm); }
+}
+const PREF_KEYS = ['voice', 'rate', 'font', 'face', 'lh', 'theme', 'mixEnglish'];
+const cleanMeta = m => { const o = { ...m }; delete o.owner; delete o.remoteOnly; delete o.textGroup; delete o._savedGroup; return o; };
+const Sync = {
+  busy: false, posTimer: 0, lastPush: 0, prefsTimer: 0, applying: false,
+  on() { return !!(Acct.get() && useCloud()); },
+  async full() {
+    const a = Acct.get(); if (!this.on() || this.busy) return; this.busy = true;
+    try {
+      for (const id of JSON.parse(localStorage.getItem('reader.pendingDel') || '[]')) await api('/lib/' + id, { method: 'DELETE' });
+      localStorage.removeItem('reader.pendingDel');
+      const [l, d] = await Promise.all([api('/lib'), api('/lib-deleted')]);
+      if (!l.ok) return;
+      const mine = (await DB.all('books')).filter(b => b.owner === a.id), byId = new Map(mine.map(b => [b.id, b]));
+      let changed = false;
+      for (const m of l.j || []) {
+        const loc = byId.get(m.id); byId.delete(m.id);
+        const playingThis = A.book && A.book.id === m.id && (A.state === 'playing' || A.state === 'loading');
+        if (!loc) { await DB.put('books', { ...m, owner: a.id, remoteOnly: 1 }); changed = true; }
+        else if ((m.last || 0) > (loc.last || 0) && !playingThis) {
+          Object.assign(loc, { pos: m.pos || 0, last: m.last, group: m.group || loc.group, title: m.title || loc.title });
+          if (A.book && A.book.id === loc.id) {        // this book is open here: move to the newer place (stop a paused voice first)
+            A.cur = Math.min(loc.pos, A.sentences.length - 1);
+            Object.assign(A.book, { pos: loc.pos, last: loc.last, group: loc.group, _savedGroup: loc.group });
+            if (A.state === 'paused' && A.narrator) A.narrator.stop();
+            renderText(A.cur); highlight(A.cur); updateProgress();
+          }
+          await DB.put('books', loc); changed = true;
+        }
+        else if ((loc.last || 0) > (m.last || 0)) await this.pushPos(loc, true);
+      }
+      const gone = new Set(d.ok ? d.j : []);
+      for (const loc of byId.values()) {
+        if (gone.has(loc.id)) { await DB.del('books', loc.id); await DB.del('texts', loc.id); changed = true; }
+        else if (!loc.remoteOnly) await this.upload(loc);
+      }
+      if (changed && $('home').classList.contains('active')) renderHome();
+    } finally { this.busy = false; }
+  },
+  async upload(meta) {
+    if (!this.on()) return;
+    const t = await DB.get('texts', meta.id); if (!t) return;
+    await api('/lib/' + meta.id, { method: 'PUT', body: JSON.stringify({ meta: cleanMeta(meta), sentences: t.sentences }), timeout: 60000 });
+  },
+  async pushPos(meta, force) {
+    if (!this.on() || !meta) return;
+    const now = Date.now(); if (!force && now - this.lastPush < 15000) return; this.lastPush = now;
+    await api(`/lib/${meta.id}/pos`, { method: 'POST', body: JSON.stringify({ pos: meta.pos || 0, last: meta.last || now, group: meta.group, downloaded: meta.downloaded || 0 }) });
+  },
+  async remove(id) {
+    if (!this.on()) return;
+    const r = await api('/lib/' + id, { method: 'DELETE' });
+    if (!r.ok) { const p = JSON.parse(localStorage.getItem('reader.pendingDel') || '[]'); p.push(id); localStorage.setItem('reader.pendingDel', JSON.stringify(p)); }
+  },
+  prefsChanged() {
+    if (this.applying || !this.on()) return;
+    clearTimeout(this.prefsTimer);
+    this.prefsTimer = setTimeout(() => { const p = {}; PREF_KEYS.forEach(k => p[k] = S[k]); api('/prefs', { method: 'PUT', body: JSON.stringify(p) }); }, 2000);
+  },
+  async pullPrefs() {
+    const r = await api('/prefs'); if (!r.ok || !r.j) return;
+    this.applying = true;
+    PREF_KEYS.forEach(k => { if (r.j[k] !== undefined) S[k] = k === 'voice' ? { ...S.voice, ...r.j.voice } : r.j[k]; });
+    saveSettings(); this.applying = false;
+    applyFont(); updateSpeedBtn();
+  },
+};
+window.Sync = Sync;
+
+async function loggedIn(res) {
+  Acct.set({ id: res.user, name: res.name, token: res.token });
+  // books already on this phone from before accounts: they become this person's
+  for (const b of await DB.all('books')) if (!b.owner) { b.owner = res.user; await DB.put('books', b); }
+  sheet('pinSheet', false);
+  await Sync.pullPrefs();
+  show('home'); await renderHome();
+  Sync.full();
+}
+function logout() {
+  if (A.narrator && A.state !== 'idle') { saveProgress(true); A.narrator.stop(); }
+  A.book = null; Acct.clear(); showWho();
+}
+async function showWho(note) {
+  show('who');
+  $('whoNote').textContent = note || '';
+  $('whoList').innerHTML = '<p class="hint">攞緊名單…</p>';
+  const r = await api('/users');
+  if (!r.ok) { $('whoList').innerHTML = ''; $('whoNote').textContent = '連唔到 Mac mini，入唔到戶口。睇吓部 Mac 有冇開住，再撳一次重試。'; $('whoList').innerHTML = '<button class="big" id="whoRetry">🔄 重試</button>'; $('whoRetry').onclick = () => showWho(); return; }
+  $('whoList').innerHTML = r.j.map(u => `<button class="whoBtn" data-u="${esc(u.id)}" data-pin="${u.hasPin ? 1 : 0}" data-name="${esc(u.name)}"><span class="av">${esc(u.name.slice(0, 1))}</span>${esc(u.name)}</button>`).join('');
+}
+$('whoList').addEventListener('click', e => {
+  const b = e.target.closest('.whoBtn'); if (!b) return;
+  pinAsk({ user: b.dataset.u, name: b.dataset.name, mode: b.dataset.pin === '1' ? 'login' : 'new1' });
+});
+
+/* ---- PIN pad ---- */
+const P = { user: '', name: '', mode: '', typed: '', first: '', old: '' };
+const PIN_TEXT = {
+  login: n => [`${n}，請入密碼`, '4 位數字'],
+  new1: n => [`${n}，設定你嘅密碼`, '揀 4 個數字，其他人就睇唔到你嘅書'],
+  new2: n => ['再入多一次', '確認你嘅 4 位密碼'],
+  old: n => ['入你而家嘅密碼', ''],
+  chg1: n => ['入新密碼', '4 位數字'],
+  chg2: n => ['再入多一次新密碼', ''],
+};
+function pinAsk(o) {
+  Object.assign(P, o, { typed: '' });
+  const [t, h] = PIN_TEXT[P.mode](P.name);
+  $('pinTitle').textContent = t; $('pinHint').textContent = h; $('pinErr').textContent = '';
+  drawDots(); sheet('pinSheet', true);
+}
+function drawDots() { $('pinDots').querySelectorAll('i').forEach((d, i) => d.classList.toggle('on', i < P.typed.length)); }
+$('pinPad').addEventListener('click', async e => {
+  const k = e.target.closest('button'); if (!k) return;
+  const v = k.dataset.k;
+  if (v === 'x') { sheet('pinSheet', false); return; }
+  if (v === 'b') { P.typed = P.typed.slice(0, -1); drawDots(); return; }
+  if (P.typed.length >= 4) return;
+  P.typed += v; drawDots(); $('pinErr').textContent = '';
+  if (P.typed.length < 4) return;
+  await new Promise(r => setTimeout(r, 120));
+  const pin = P.typed;
+  if (P.mode === 'new1' || P.mode === 'chg1') { pinAsk({ mode: P.mode === 'new1' ? 'new2' : 'chg2', first: pin }); return; }
+  if (P.mode === 'new2' || P.mode === 'chg2') {
+    if (pin !== P.first) { pinAsk({ mode: P.mode === 'new2' ? 'new1' : 'chg1' }); $('pinErr').textContent = '兩次唔一樣，再嚟過'; return; }
+    const r = await api('/users/pin', { method: 'POST', body: JSON.stringify({ user: P.user, pin: P.old || '', newPin: pin }) });
+    if (r.ok) { if (P.mode === 'chg2') { Acct.set({ id: r.j.user, name: r.j.name, token: r.j.token }); sheet('pinSheet', false); alert('密碼改好咗 ✅'); } else loggedIn(r.j); }
+    else pinFail(r);
+    return;
+  }
+  if (P.mode === 'old') { pinAsk({ mode: 'chg1', old: pin }); return; }
+  const r = await api('/login', { method: 'POST', body: JSON.stringify({ user: P.user, pin }) });
+  if (r.ok) loggedIn(r.j);
+  else if (r.status === 409) pinAsk({ mode: 'new1' });
+  else pinFail(r);
+});
+function pinFail(r) {
+  P.typed = ''; drawDots();
+  $('pinErr').textContent = r.status === 403 ? '密碼唔啱，再試吓' : r.status === 429 ? '試錯太多次，等 5 分鐘再試' : r.status === 0 ? '連唔到 Mac mini' : '出錯：' + ((r.j && r.j.error) || r.status);
+  if (P.mode === 'chg2' || P.mode === 'chg1') P.mode = 'old';
+}
+$('whoBtn').onclick = () => { if (confirm('轉第二個人？')) logout(); };
+$('changePin').onclick = () => { const a = Acct.get(); if (a) pinAsk({ user: a.id, name: a.name, mode: 'old', old: '' }); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Sync.full(); else if (A.book) Sync.pushPos(A.book, true); });
 
 /* ====================== install / start ====================== */
 let installEvt = null;
@@ -933,6 +1290,38 @@ window.addEventListener('beforeinstallprompt', e => {
   b.onclick = async () => { installEvt.prompt(); await installEvt.userChoice; b.remove(); };
   if (!$('installBtn')) $('home').insertBefore(b, $('banner'));
 });
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js', { scope: './' }).catch(() => { });
-updateSpeedBtn(); applyFont(); renderHome(); pruneAudio().catch(() => { });
-window.__reader = { A, S, DB, cloudNarrator, deviceNarrator, VERSION };
+/* ====================== updates ======================
+   Each time the app opens or comes back on screen it asks for version.json (never cached).
+   When a newer version is on the site it fetches it, and switches over when nothing is playing. */
+let swReg = null, updateReady = null;
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' }).then(r => { swReg = r; }).catch(() => { });
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (updateReady && !reloading) { reloading = true; applyUpdate(); } });
+}
+const newer = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+async function checkUpdate() {
+  if (!/^https?:/.test(location.protocol)) return;
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!newer(j.version, VERSION)) return;
+    updateReady = j.version;
+    try { if (swReg) await swReg.update(); } catch (e) { }
+    applyUpdate();
+  } catch (e) { }
+}
+function applyUpdate() {
+  if (!updateReady) return;
+  const busyNow = A.state === 'playing' || A.state === 'loading' || cloudNarrator.downloading || !$('home').classList.contains('active') || document.querySelector('.sheet:not(.hidden)');
+  const tried = sessionStorage.getItem('reader.reloadFor');
+  if (!busyNow && tried !== updateReady) { sessionStorage.setItem('reader.reloadFor', updateReady); saveProgress(true); location.reload(); return; }
+  const n = $('updateNote');
+  n.innerHTML = `有新版本 ${esc(updateReady)}。 <button id="updateNow">更新</button>`; n.classList.remove('hidden');
+  $('updateNow').onclick = () => { saveProgress(true); location.reload(); };
+}
+checkUpdate();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkUpdate(); });
+updateSpeedBtn(); applyFont(); if (useCloud() && hasAccounts() && !Acct.get()) showWho(); else renderHome(); pruneAudio().catch(() => { });
+window.__reader = { A, S, DB, cloudNarrator, deviceNarrator, VERSION, Acct, Sync };

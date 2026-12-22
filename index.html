@@ -15,11 +15,13 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div id="updateNote" class="updateNote hidden"></div>
 
 <!-- ============ 書架 HOME ============ -->
 <section id="home" class="view active">
   <header class="top">
     <h1>📖 朗讀</h1>
+    <button class="chip hidden" id="whoBtn">👤</button>
     <button class="icon" id="openSettings" aria-label="設定">⚙️</button>
   </header>
   <button class="big primary" id="addBtn">＋ 加入要讀嘅嘢</button>
@@ -27,6 +29,29 @@
   <div id="bookList"></div>
   <p class="hint" id="emptyHint">未有書。撳上面「加入」揀檔案、影相、貼上文字或者貼網址。</p>
 </section>
+
+<!-- ============ 邊個 WHO ============ -->
+<section id="who" class="view">
+  <header class="top"><h1>📖 邊個聽緊？</h1></header>
+  <p class="hint">揀你嘅名，入你自己嘅書架。每人有自己嘅 4 位密碼，其他人睇唔到你嘅書。</p>
+  <div id="whoList" class="whoGrid"></div>
+  <p class="hint" id="whoNote"></p>
+</section>
+
+<div id="pinSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody pin">
+    <h2 id="pinTitle"></h2>
+    <p class="hint" id="pinHint"></p>
+    <div class="pinDots" id="pinDots"><i></i><i></i><i></i><i></i></div>
+    <p id="pinErr" class="status err"></p>
+    <div class="pinPad" id="pinPad">
+      <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+      <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+      <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+      <button data-k="x" class="ghost">取消</button><button data-k="0">0</button><button data-k="b" class="ghost">⌫</button>
+    </div>
+  </div>
+</div>
 
 <!-- ============ 加入 ADD ============ -->
 <div id="addSheet" class="sheet hidden" role="dialog">
@@ -78,18 +103,18 @@
 
 <!-- ============ 播放 PLAYER ============ -->
 <section id="player" class="view">
-  <header class="top">
+  <header class="top slim">
     <button class="icon" id="backHome" aria-label="返回">‹</button>
     <h1 id="bookTitle" class="ellipsis">—</h1>
-    <button class="icon" id="fontBtn" aria-label="字體大小">Aa</button>
+    <div class="langRow" id="langRow" aria-label="語言">
+      <button data-group="yue">粵</button>
+      <button data-group="eng">EN</button>
+      <button data-group="cmn">普</button>
+    </div>
+    <button class="icon small" id="fontBtn" aria-label="字體">Aa</button>
   </header>
-  <div class="langRow" id="langRow">
-    <button data-group="yue">廣東話</button>
-    <button data-group="eng">English</button>
-    <button data-group="cmn">普通話</button>
-  </div>
   <div id="engineNote" class="note hidden"></div>
-  <div id="textView" class="textView"></div>
+  <div class="textWrap"><div id="textView" class="textView"></div><button id="followBtn" class="follow hidden">⤓ 跟住讀緊嘅位置</button></div>
   <footer class="controls">
     <div class="progressRow">
       <span id="progLabel">0%</span>
@@ -97,20 +122,35 @@
       <span id="timeLeft"></span>
     </div>
     <div class="mainBtns">
-      <button class="round" id="prevBtn" aria-label="上一句">⏮</button>
+      <button class="round" id="chapBtn" aria-label="章節">☰<small>章節</small></button>
+      <button class="round" id="prevBtn" aria-label="退後 15 秒">↺<small>15 秒</small></button>
       <button class="round play" id="playBtn" aria-label="播放">▶</button>
-      <button class="round" id="nextBtn" aria-label="下一句">⏭</button>
+      <button class="round" id="nextBtn" aria-label="向前 15 秒">↻<small>15 秒</small></button>
     </div>
     <div class="subBtns">
       <button id="voiceBtn">🗣 聲音</button>
       <button id="speedBtn">速度 1.0x</button>
       <button id="sleepBtn">定時 關</button>
-      <button id="chapBtn">章節</button>
       <button id="dlBtn">⬇️ 下載</button>
     </div>
     <div id="status" class="status"></div>
   </footer>
 </section>
+
+<div id="fontSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>閱讀設定</h2>
+    <p class="hint">字體大小</p>
+    <div class="grid4"><button data-fs="18">細</button><button data-fs="22">中</button><button data-fs="26">大</button><button data-fs="32">特大</button></div>
+    <p class="hint">字款</p>
+    <div class="grid2"><button data-face="serif" class="big">明體（似書）</button><button data-face="sans" class="big">黑體（清晰）</button></div>
+    <p class="hint">行距</p>
+    <div class="grid2"><button data-lh="std" class="big">標準</button><button data-lh="wide" class="big">寬鬆</button></div>
+    <p class="hint">底色</p>
+    <div class="grid2"><button data-theme="dark" class="big">🌙 深色</button><button data-theme="paper" class="big">📄 米黃紙</button></div>
+    <button class="big ghost" data-close>完成</button>
+  </div>
+</div>
 
 <div id="voiceSheet" class="sheet hidden" role="dialog">
   <div class="sheetBody">
@@ -175,6 +215,11 @@
     <div class="grid4">
       <button data-font="18">細</button><button data-font="22">中</button><button data-font="26">大</button><button data-font="32">特大</button>
     </div>
+  </div>
+  <div class="card">
+    <h3>我嘅戶口</h3>
+    <button class="big hidden" id="changePin">🔑 改我嘅 4 位密碼</button>
+    <p class="hint">書同讀到邊度存喺 Mac mini，用邊部手機入返自己戶口都會同步。Mac 熄咗嘅時候，手機照樣用到已經有嘅書。</p>
   </div>
   <div class="card">
     <h3>儲存</h3>

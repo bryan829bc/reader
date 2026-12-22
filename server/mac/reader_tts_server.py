@@ -5,6 +5,10 @@ Same API as the Cloudflare Worker, so the Reader app can point at either:
   POST /tts    {"segments":[{"voice","text","pause"}]}  -> audio/mpeg
   GET  /fetch?url=...                                   -> {"url","html"}
   GET  /health
+  Family accounts (books + reading position kept on this Mac, synced to every phone):
+  GET /users, POST /users/pin, POST /login, GET /lib, GET|PUT|DELETE /lib/{id}, POST /lib/{id}/pos, GET|PUT /prefs
+  Background making of a whole book: POST /prepare, GET /prepare?job=
+  Word times for highlighting: GET /words/{key}
 Every request except /health needs header X-Reader-Key == READER_KEY.
 
 Run:  READER_KEY=yourlongsecret python3 reader_tts_server.py   (port 8787)
@@ -12,7 +16,7 @@ Then expose it with Tailscale Funnel:  tailscale funnel --bg 8787
 Note: edge-tts uses Microsoft Edge's read-aloud service. It is free but unofficial
 and can stop working if Microsoft changes it.
 """
-import asyncio, hashlib, json, os, re, pathlib
+import asyncio, hashlib, hmac, json, os, re, pathlib, secrets, time
 from aiohttp import web, ClientSession, ClientTimeout
 import edge_tts
 
@@ -23,7 +27,7 @@ CACHE = pathlib.Path(os.environ.get("CACHE_DIR", str(pathlib.Path.home() / "Read
 CACHE.mkdir(parents=True, exist_ok=True)
 VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$")
 PITCH_RE = re.compile(r"^[+-]\d{1,2}Hz$")
-SEM = asyncio.Semaphore(2)   # be gentle with Microsoft's service
+SEM = asyncio.Semaphore(3)   # be gentle with Microsoft's service
 MAX_CHARS = 5000
 
 
@@ -32,9 +36,9 @@ def cors_headers(req):
     ok = "*" in ALLOWED or origin in ALLOWED or origin.startswith("http://localhost")
     return {
         "Access-Control-Allow-Origin": origin if ok and origin else (ALLOWED[0] if ALLOWED else "*"),
-        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type,X-Reader-Key",
-        "Access-Control-Expose-Headers": "X-Chars,X-Cache",
+        "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type,X-Reader-Key,X-User-Token",
+        "Access-Control-Expose-Headers": "X-Chars,X-Cache,X-Times,X-Key",
         "Vary": "Origin",
     }
 
@@ -56,17 +60,27 @@ async def mw(req, handler):
     return resp
 
 
+BYTES_PER_SEC = 6000          # edge-tts MP3: 48 kbit/s mono, constant bit rate
+
+
 async def synth_one(voice, text, pitch="+0Hz"):
+    """Returns (mp3 bytes, [(seconds, word), ...]) - the word times drive the on-screen highlight."""
     last = None
     for attempt in range(4):              # edge-tts fails now and then: retry before giving up
         try:
             async with SEM:
-                out = bytearray()
-                async for chunk in edge_tts.Communicate(text, voice, pitch=pitch).stream():
+                out, words = bytearray(), []
+                try:
+                    com = edge_tts.Communicate(text, voice, pitch=pitch, boundary="WordBoundary")
+                except TypeError:          # older edge-tts: word boundaries are the default
+                    com = edge_tts.Communicate(text, voice, pitch=pitch)
+                async for chunk in com.stream():
                     if chunk["type"] == "audio":
                         out += chunk["data"]
+                    elif chunk["type"] == "WordBoundary":
+                        words.append((chunk["offset"] / 1e7, chunk.get("text", "")))
             if len(out) > 500:
-                return bytes(out)
+                return bytes(out), words
             last = "empty audio"
         except Exception as e:  # noqa
             last = str(e)
@@ -74,34 +88,294 @@ async def synth_one(voice, text, pitch="+0Hz"):
     raise web.HTTPBadGateway(reason=f"edge-tts failed: {last}"[:200])
 
 
-async def tts(req):
-    body = await req.json()
-    segs = body.get("segments") or []
-    clean, chars = [], 0
-    for s in segs:
+def seg_times(texts, words, start):
+    """Start time of each text (joined with spaces into one run) from the word times,
+    plus each word as (text index, char offset in that text, length, seconds)."""
+    joined, starts = "", []
+    for i, t in enumerate(texts):
+        if i:
+            joined += " "
+        starts.append(len(joined)); joined += t
+    times, wl, cur, k = [None] * len(texts), [], 0, 0
+    for off, w in words:
+        w = (w or "").strip()
+        if not w:
+            continue
+        j = joined.find(w, cur)
+        if j < 0 or j - cur > 200:
+            continue
+        cur = j + len(w)
+        while k + 1 < len(starts) and starts[k + 1] <= j:
+            k += 1
+        tm = round(start + off, 2)
+        if times[k] is None:
+            times[k] = tm
+        wl.append((k, j - starts[k], len(w), tm))
+    if times and times[0] is None:
+        times[0] = round(start, 2)
+    return times, wl
+
+
+def runs_of(segs):
+    clean, chars, idx = [], 0, []
+    for n, s in enumerate(segs):
         v, t, p = str(s.get("voice", "")), str(s.get("text", "")).strip(), str(s.get("pitch") or "+0Hz")
         if not VOICE_RE.match(v) or not PITCH_RE.match(p):
             raise web.HTTPBadRequest(reason="bad voice")
         if t:
-            clean.append(((v, p), t)); chars += len(t)
+            clean.append(((v, p), t)); chars += len(t); idx.append(n)
     if not clean or chars > MAX_CHARS:
         raise web.HTTPBadRequest(reason="bad text")
     # Merge runs of the same voice (edge-tts takes one voice per call); MP3 frames concatenate cleanly.
     runs = []
-    for v, t in clean:
+    for (v, t), n in zip(clean, idx):
         if runs and runs[-1][0] == v:
-            runs[-1][1].append(t)
+            runs[-1][1].append(t); runs[-1][2].append(n)
         else:
-            runs.append((v, [t]))
-    key = hashlib.sha256(json.dumps(runs, ensure_ascii=False).encode()).hexdigest()
-    f = CACHE / f"{key}.mp3"
+            runs.append((v, [t], [n]))
+    key = hashlib.sha256(json.dumps([(r[0], r[1]) for r in runs], ensure_ascii=False).encode()).hexdigest()
+    return runs, key, chars
+
+
+async def make_audio(segs):
+    """Returns (key, mp3 bytes, times header, hit). Saved in the cache so it's made only once."""
+    runs, key, chars = runs_of(segs)
+    f, ft, fw = CACHE / f"{key}.mp3", CACHE / f"{key}.times", CACHE / f"{key}.words"
     if f.exists():
-        return web.Response(body=f.read_bytes(), content_type="audio/mpeg", headers={"X-Cache": "HIT", "X-Chars": "0"})
-    audio = b"".join([await synth_one(vp[0], " ".join(ts), vp[1]) for vp, ts in runs])
+        return key, f.read_bytes(), (ft.read_text() if ft.exists() else ""), True
+    results = await asyncio.gather(*[synth_one(vp[0], " ".join(ts), vp[1]) for vp, ts, _ in runs])
+    audio, times, words, t0 = bytearray(), [None] * len(segs), [], 0.0
+    for (vp, ts, ns), (mp3, wds) in zip(runs, results):
+        st, wl = seg_times(ts, wds, t0)
+        for n, tm in zip(ns, st):
+            times[n] = tm
+        words += [(ns[k], o, ln, tm) for k, o, ln, tm in wl]
+        audio += mp3; t0 += len(mp3) / BYTES_PER_SEC
     if not audio:
         raise web.HTTPBadGateway(reason="no audio")
-    f.write_bytes(audio)
-    return web.Response(body=audio, content_type="audio/mpeg", headers={"X-Cache": "MISS", "X-Chars": str(chars)})
+    xt = ",".join("" if x is None else str(x) for x in times)
+    f.write_bytes(bytes(audio)); ft.write_text(xt); fw.write_text(json.dumps(words, separators=(",", ":")))
+    return key, bytes(audio), xt, False
+
+
+async def tts(req):
+    body = await req.json()
+    key, audio, xt, hit = await make_audio(body.get("segments") or [])
+    h = {"X-Cache": "HIT" if hit else "MISS", "X-Key": key}
+    if xt:
+        h["X-Times"] = xt
+    return web.Response(body=audio, content_type="audio/mpeg", headers=h)
+
+
+async def words(req):
+    key = req.match_info["key"]
+    if not re.match(r"^[0-9a-f]{64}$", key):
+        raise web.HTTPBadRequest(reason="bad key")
+    fw = CACHE / f"{key}.words"
+    return web.json_response(json.loads(fw.read_text()) if fw.exists() else [])
+
+
+# ---------------- background: make a whole book on the Mac ----------------
+JOBS = {}   # job id -> {"total", "done", "failed", "parts", "t"}
+
+
+async def run_job(jid):
+    j = JOBS[jid]
+    for segs in j["parts"]:
+        if JOBS.get(jid) is not j:
+            return
+        try:
+            await make_audio(segs)
+        except Exception:  # noqa  (bad part or Microsoft hiccup: skip, the phone retries it later)
+            j["failed"] += 1
+        j["done"] += 1; j["t"] = time.time()
+    j["parts"] = []
+
+
+async def prepare(req):
+    if req.method == "GET":
+        j = JOBS.get(req.query.get("job", ""))
+        return web.json_response({"done": j["done"], "total": j["total"], "failed": j["failed"]} if j else {"done": 0, "total": 0, "failed": 0, "none": True})
+    body = await req.json()
+    jid, parts = str(body.get("job", ""))[:80], body.get("parts") or []
+    if not jid or not isinstance(parts, list) or len(parts) > 5000:
+        raise web.HTTPBadRequest(reason="bad job")
+    old = JOBS.get(jid)
+    if old and old["done"] < old["total"]:
+        return web.json_response({"done": old["done"], "total": old["total"], "failed": old["failed"]})
+    for k in [k for k, v in JOBS.items() if time.time() - v["t"] > 86400]:
+        JOBS.pop(k, None)
+    JOBS[jid] = {"total": len(parts), "done": 0, "failed": 0, "parts": parts, "t": time.time()}
+    asyncio.get_running_loop().create_task(run_job(jid))
+    return web.json_response({"done": 0, "total": len(parts), "failed": 0})
+
+
+# ---------------- family accounts ----------------
+DATA = pathlib.Path(os.environ.get("DATA_DIR", str(CACHE.parent / "library")))
+DATA.mkdir(parents=True, exist_ok=True)
+USERS_F, TOKENS_F = DATA / "users.json", DATA / "tokens.json"
+FAMILY = ["Alvin", "Heidi", "Bryan", "Samantha", "Zac", "Anna"]
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+TRIES = {}  # user -> [fails, locked_until]
+
+
+def jload(f, default):
+    try:
+        return json.loads(f.read_text())
+    except Exception:  # noqa
+        return default
+
+
+def jsave(f, obj):
+    tmp = f.with_suffix(".tmp"); tmp.write_text(json.dumps(obj, ensure_ascii=False)); tmp.replace(f)
+
+
+def users():
+    u = jload(USERS_F, None)
+    if u is None:
+        u = {n.lower(): {"name": n} for n in FAMILY}
+        jsave(USERS_F, u)
+    return u
+
+
+def pin_hash(pin, salt):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 120_000).hex()
+
+
+def need_user(req):
+    tok = req.headers.get("X-User-Token", "")
+    uid = jload(TOKENS_F, {}).get(tok) if tok else None
+    if not uid or uid not in users():
+        raise web.HTTPUnauthorized(reason="login")
+    d = DATA / uid; d.mkdir(exist_ok=True)
+    return uid, d
+
+
+async def list_users(req):
+    return web.json_response([{"id": k, "name": v["name"], "hasPin": bool(v.get("pin"))} for k, v in users().items()])
+
+
+def check_pin(uid, pin):
+    u = users().get(uid)
+    if not u:
+        raise web.HTTPNotFound(reason="no user")
+    fails, until = TRIES.get(uid, [0, 0])
+    if until > time.time():
+        raise web.HTTPTooManyRequests(reason=f"wait {int(until - time.time())}")
+    if not u.get("pin"):
+        return u, False
+    ok = hmac.compare_digest(pin_hash(pin, u["salt"]), u["pin"])
+    if not ok:                                  # 5 wrong tries: locked for 5 minutes
+        fails += 1
+        TRIES[uid] = [0, time.time() + 300] if fails >= 5 else [fails, 0]
+        raise web.HTTPForbidden(reason="pin")
+    TRIES.pop(uid, None)
+    return u, True
+
+
+def new_token(uid):
+    toks = jload(TOKENS_F, {})
+    t = secrets.token_urlsafe(24); toks[t] = uid; jsave(TOKENS_F, toks)
+    return t
+
+
+async def set_pin(req):
+    b = await req.json()
+    uid, pin, new = str(b.get("user", "")), str(b.get("pin", "")), str(b.get("newPin", ""))
+    if not re.match(r"^\d{4}$", new):
+        raise web.HTTPBadRequest(reason="pin must be 4 digits")
+    us = users()
+    u, had = check_pin(uid, pin)
+    if u.get("pin") and not had:
+        raise web.HTTPForbidden(reason="pin")
+    salt = secrets.token_hex(16)
+    us[uid].update(salt=salt, pin=pin_hash(new, salt)); jsave(USERS_F, us)
+    return web.json_response({"token": new_token(uid), "user": uid, "name": us[uid]["name"]})
+
+
+async def login(req):
+    b = await req.json()
+    uid, pin = str(b.get("user", "")), str(b.get("pin", ""))
+    u, ok = check_pin(uid, pin)
+    if not u.get("pin"):
+        return web.json_response({"needPin": True}, status=409)
+    return web.json_response({"token": new_token(uid), "user": uid, "name": u["name"]})
+
+
+async def lib_list(req):
+    uid, d = need_user(req)
+    out = [jload(f, None) for f in sorted(d.glob("*.meta.json"))]
+    return web.json_response([m for m in out if m])
+
+
+def book_id(req):
+    bid = req.match_info["id"]
+    if not ID_RE.match(bid):
+        raise web.HTTPBadRequest(reason="bad id")
+    return bid
+
+
+async def lib_get(req):
+    uid, d = need_user(req); bid = book_id(req)
+    t = jload(d / f"{bid}.text.json", None)
+    if t is None:
+        raise web.HTTPNotFound(reason="no book")
+    return web.json_response({"meta": jload(d / f"{bid}.meta.json", {}), "sentences": t})
+
+
+async def lib_put(req):
+    uid, d = need_user(req); bid = book_id(req)
+    b = await req.json()
+    meta = b.get("meta") or {}
+    meta["id"] = bid
+    old = jload(d / f"{bid}.meta.json", {})
+    if old and (old.get("last") or 0) > (meta.get("last") or 0):     # keep the newer reading position
+        meta["pos"], meta["last"] = old.get("pos", 0), old.get("last")
+    if "sentences" in b:
+        jsave(d / f"{bid}.text.json", b["sentences"])
+    elif not (d / f"{bid}.text.json").exists():
+        raise web.HTTPBadRequest(reason="text needed")
+    jsave(d / f"{bid}.meta.json", meta)
+    return web.json_response(meta)
+
+
+async def lib_pos(req):
+    uid, d = need_user(req); bid = book_id(req)
+    b = await req.json()
+    f = d / f"{bid}.meta.json"
+    meta = jload(f, None)
+    if meta is None:
+        raise web.HTTPNotFound(reason="no book")
+    if (b.get("last") or 0) >= (meta.get("last") or 0):
+        meta["pos"], meta["last"] = int(b.get("pos") or 0), b.get("last")
+        for k in ("group", "downloaded"):
+            if k in b:
+                meta[k] = b[k]
+        jsave(f, meta)
+    return web.json_response(meta)
+
+
+async def lib_del(req):
+    uid, d = need_user(req); bid = book_id(req)
+    for f in (d / f"{bid}.meta.json", d / f"{bid}.text.json"):
+        f.unlink(missing_ok=True)
+    gone = jload(d / "deleted.json", []); gone = (gone + [bid])[-500:]; jsave(d / "deleted.json", gone)
+    return web.json_response({"ok": True})
+
+
+async def lib_deleted(req):
+    uid, d = need_user(req)
+    return web.json_response(jload(d / "deleted.json", []))
+
+
+async def prefs(req):
+    uid, d = need_user(req)
+    f = d / "prefs.json"
+    if req.method == "PUT":
+        b = await req.json()
+        if isinstance(b, dict):
+            jsave(f, b)
+    return web.json_response(jload(f, {}))
 
 
 async def fetch_page(req):
@@ -123,11 +397,15 @@ async def fetch_page(req):
 
 
 async def health(req):
-    return web.json_response({"ok": True, "app": "reader-tts", "engine": "edge-tts", "version": "2.1"})
+    return web.json_response({"ok": True, "app": "reader-tts", "engine": "edge-tts", "version": "2.4", "times": True, "words": True, "accounts": True, "prepare": True})
 
 
-app = web.Application(middlewares=[mw], client_max_size=1_000_000)
-app.add_routes([web.get("/", health), web.get("/health", health), web.post("/tts", tts), web.get("/fetch", fetch_page)])
+app = web.Application(middlewares=[mw], client_max_size=30_000_000)
+app.add_routes([web.get("/", health), web.get("/health", health), web.post("/tts", tts), web.get("/fetch", fetch_page),
+                web.get("/words/{key}", words), web.post("/prepare", prepare), web.get("/prepare", prepare),
+                web.get("/users", list_users), web.post("/users/pin", set_pin), web.post("/login", login),
+                web.get("/lib", lib_list), web.get("/lib-deleted", lib_deleted), web.get("/lib/{id}", lib_get), web.put("/lib/{id}", lib_put),
+                web.delete("/lib/{id}", lib_del), web.post("/lib/{id}/pos", lib_pos), web.get("/prefs", prefs), web.put("/prefs", prefs)])
 
 if __name__ == "__main__":
     if not KEY:
