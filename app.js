@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.1.3';
+const VERSION = '2.2.0';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -126,7 +126,7 @@ const DB = {
   all: s => DB.op(s, 'readonly', st => st.getAll()),
   clear: s => DB.op(s, 'readwrite', st => st.clear()),
 };
-async function pruneAudio(maxBytes = 300e6) {
+async function pruneAudio(maxBytes = 2e9) {
   const items = (await DB.all('audio')).map(a => ({ k: a.k, t: a.t, size: a.size || 0 }));
   let total = items.reduce((n, a) => n + a.size, 0);
   if (total <= maxBytes) return;
@@ -159,273 +159,275 @@ function voiceFor(t, group) {
 /* ====================== app state ====================== */
 const A = { book: null, sentences: [], cur: 0, state: 'idle', narrator: null, sleepAt: 0, lastSave: 0, userScrollAt: 0 };
 
-/* ====================== cloud narrator (MP3 stream) ====================== */
+/* ====================== cloud narrator (natural voices) ======================
+   How it keeps going on a locked iPhone:
+   - The book is cut into fixed small parts (about a minute of speech each). Two parts are made
+     at a time by the voice server and saved on the phone (IndexedDB), far ahead of where you are.
+   - Saved parts are joined into ONE long MP3 file and played by one <audio> element, so the phone
+     plays straight through with nothing to do while the screen is locked.
+   - Whenever the app is on screen and more parts are ready, the long file is rebuilt (same position).
+   - "Download the whole book" saves every part, so it plays offline with no Mac needed. */
 const audio = $('audio');
-const MS_CLASS = window.ManagedMediaSource || window.MediaSource;
-const canMSE = () => !!(MS_CLASS && MS_CLASS.isTypeSupported && MS_CLASS.isTypeSupported('audio/mpeg')) && !localStorage.getItem('reader.noMSE');
+const BYTES_PER_SEC = 6000;            // server MP3 is 48 kbit/s constant bit rate
+const AHEAD_SECS = 60 * 60;            // keep up to an hour ready while listening
+const SEG_MAX_SECS = 4 * 3600;         // longest single file handed to the player
+const WORKERS = 2;
+
+function buildPlan(sentences, group) {
+  const plan = [];
+  const chapterStarts = new Set(((A.book && A.book.chapters) || []).map(c => c.i));
+  let cur = null;
+  const flush = () => { if (cur) { cur.total = cur.est.reduce((a, b) => a + b, 0) || 1; plan.push(cur); } cur = null; };
+  for (let i = 0; i < sentences.length; i++) {
+    const t = sentences[i].t, e = estSecs(t), sp = spoken(t);
+    const cjk = (sp.match(CJK_G) || []).length;
+    const maxChars = cjk > sp.length * 0.3 ? 300 : 700;
+    if (cur && (chapterStarts.has(i) || cur.secs + e > 70 || cur.chars + sp.length > maxChars || cur.voices.size > 30)) flush();
+    if (!cur) cur = { from: i, to: i, segs: [], est: [], secs: 0, chars: 0, voices: new Set() };
+    const v = voiceFor(t, group);
+    if (sp) segs_push(cur, { ...voiceSeg(v), text: sp, pause: (sentences[i].p || sentences[i].h) && i > cur.from ? 350 : 0 });
+    cur.voices.add(v); cur.est.push(e); cur.secs += e; cur.chars += sp.length; cur.to = i + 1;
+  }
+  flush();
+  return plan;
+}
+function segs_push(c, s) { c.segs.push(s); }
 
 class CloudNarrator {
-  constructor() { this.session = 0; this.kick = () => { }; this.bound = false; }
+  constructor() { this.session = 0; this.bound = false; this.plan = null; this.planSig = ''; }
   bind() {
     if (this.bound) return; this.bound = true;
     audio.addEventListener('timeupdate', () => this.onTime());
     audio.addEventListener('ended', () => this.onEnded());
-    audio.addEventListener('playing', () => { audio.playbackRate = S.rate; if (A.narrator === this) setState('playing'); });
-    audio.addEventListener('waiting', () => { if (A.narrator === this && A.state === 'playing') status('準備緊下一段聲音…'); });
-    audio.addEventListener('pause', () => { if (A.narrator === this && A.state === 'playing' && !this.switching) setState('paused'); });
-    audio.addEventListener('error', () => this.onMediaError());
+    audio.addEventListener('playing', () => { audio.playbackRate = S.rate; if (A.narrator === this && !this.waiting) setState('playing'); });
+    audio.addEventListener('pause', () => { if (A.narrator === this && A.state === 'playing' && !this.switching && !audio.ended) setState('paused'); });
+    audio.addEventListener('loadedmetadata', () => this.onMeta());
+    document.addEventListener('visibilitychange', () => { if (A.narrator === this && A.state === 'playing') this.extend(true); });
   }
-  // Must be called from a tap (user gesture) so the phone lets audio start.
-  start(idx) {
-    this.bind();
-    this.teardown();
-    const sid = ++this.session;
-    this.mse = canMSE();
-    this.chunks = []; this.appended = []; this.queue = []; this.planFrom = idx; this.planN = 0; this.finished = false;
-    this.cur = null; this.fatal = null;
-    if (this.mse) this.setupMSE(); else this.setupSrc();
-    audio.playbackRate = S.rate; audio.defaultPlaybackRate = S.rate;
-    const p = audio.play(); if (p && p.catch) p.catch(() => { });
-    setState('loading'); status('準備緊聲音…');
-    this.pump(sid);
+  ensurePlan() {
+    const sig = A.book.id + '|' + A.book.group + '|' + JSON.stringify(S.voice) + '|' + S.mixEnglish;
+    if (this.plan && this.planSig === sig) return this.plan;
+    this.plan = buildPlan(A.sentences, A.book.group); this.planSig = sig;
+    return this.plan;
   }
-  pause() { audio.pause(); setState('paused'); }
-  resume() { const p = audio.play(); if (p && p.catch) p.catch(e => status('撳 ▶ 再試', true)); setState('playing'); }
-  stop() { this.teardown(); setState('idle'); }
-  setRate(r) { audio.playbackRate = r; audio.defaultPlaybackRate = r; }
-  teardown() {
-    this.session++;
-    this.switching = true;
-    try { audio.pause(); } catch (e) { }
-    audio.removeAttribute('src'); try { audio.load(); } catch (e) { }
-    (this.chunks || []).forEach(c => c.url && URL.revokeObjectURL(c.url));
-    if (this.msUrl) URL.revokeObjectURL(this.msUrl);
-    this.ms = null; this.sb = null; this.msUrl = null; this.chunks = []; this.appended = []; this.queue = [];
-    this.switching = false;
+  chunkOf(idx) { const p = this.plan; let lo = 0, hi = p.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (p[m].from <= idx) lo = m; else hi = m - 1; } return lo; }
+  async keyOf(c) { if (c.key === undefined) c.key = c.segs.length ? await hashKey(JSON.stringify(c.segs)) : null; return c.key; }
+  async loadCached(c) {
+    if (c.blob !== undefined) return true;
+    const k = await this.keyOf(c);
+    if (k === null) { c.blob = null; c.dur = 0; return true; }
+    try { const hit = await DB.get('audio', k); if (hit && hit.blob) { c.blob = hit.blob; c.dur = hit.blob.size / BYTES_PER_SEC; return true; } } catch (e) { }
+    return false;
   }
+  ready(c) { return c.blob !== undefined; }
 
-  /* ---- planning: chunk = several sentences, 12 s first (fast start), then 1 min, then 3 min ---- */
-  async planChunk() {
-    const ss = A.sentences, group = A.book.group;
-    const from = this.planFrom; if (from >= ss.length) return null;
-    const budget = this.planN === 0 ? 12 : this.planN === 1 ? 60 : 180;
-    const segs = [], est = []; let secs = 0, chars = 0, to = from, changes = 0, last = null;
-    for (let i = from; i < ss.length; i++) {
-      const e = estSecs(ss[i].t), sp = spoken(ss[i].t);
-      if (to > from && (secs + e > budget || chars + sp.length > 4200)) break;
-      const v = voiceFor(ss[i].t, group);
-      if (v !== last) { if (++changes > 45 && to > from) break; last = v; }
-      if (sp) segs.push({ ...voiceSeg(v), text: sp, pause: (ss[i].p || ss[i].h) && i > from ? 350 : 0 });
-      est.push(e); secs += e; chars += sp.length; to = i + 1;
-    }
-    this.planFrom = to; this.planN++;
-    const c = { from, to, segs, est, total: est.reduce((a, b) => a + b, 0) || 1, secs };
-    c.key = segs.length ? await hashKey(JSON.stringify(segs)) : null;
-    return c;
-  }
-  aheadSecs() {
-    const now = this.cur ? this.cur.chunk : null;
-    let s = 0, counting = !now;
-    for (const c of this.chunks) { if (c === now) { counting = true; s += c.secs * (1 - (this.cur.frac || 0)); continue; } if (counting) s += c.secs; }
-    return s;
-  }
-  async pump(sid) {
-    try {
-      while (sid === this.session) {
-        if (this.planFrom >= A.sentences.length) { this.finishStream(); return; }
-        if (this.chunks.length && this.aheadSecs() > 15 * 60) { await new Promise(r => { this.kick = r; setTimeout(r, 4000); }); continue; }
-        const c = await this.planChunk();
-        if (!c || sid !== this.session) return;
-        this.chunks.push(c);
-        const buf = c.segs.length ? await this.getAudio(c, sid) : null;
-        if (sid !== this.session) return;
-        await this.deliver(c, buf);
-      }
-    } catch (e) {
-      if (sid !== this.session) return;
-      this.onFatal(e);
-    }
-  }
-  async getAudio(c, sid) {
-    try { const hit = await DB.get('audio', c.key); if (hit && hit.blob) return await hit.blob.arrayBuffer(); } catch (e) { }
+  /* ---- making parts (two at a time, retried) ---- */
+  async fetchChunk(c, sid) {
+    if (await this.loadCached(c)) return;
     let tries = 0;
     while (true) {
-      if (sid !== this.session) throw new Error('cancelled');
-      const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 60000);
-      let r;
+      if (sid !== this.session && sid !== 'dl') throw new Error('cancelled');
+      const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 45000);
+      let r = null;
       try {
         r = await fetch(S.server + '/tts', { method: 'POST', signal: ctl.signal,
           headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: c.segs }) });
       } catch (e) { r = null; }
       clearTimeout(tm);
       if (r && r.ok) {
-        const buf = await r.arrayBuffer();
-        DB.put('audio', { k: c.key, blob: new Blob([buf], { type: 'audio/mpeg' }), t: Date.now(), size: buf.byteLength }).catch(() => { });
-        return buf;
+        const blob = new Blob([await r.arrayBuffer()], { type: 'audio/mpeg' });
+        if (blob.size > 200) {
+          c.blob = blob; c.dur = blob.size / BYTES_PER_SEC;
+          DB.put('audio', { k: c.key, blob, t: Date.now(), size: blob.size }).catch(() => { });
+          return;
+        }
       }
-      if (r && r.status === 401) throw Object.assign(new Error('伺服器密碼唔啱，請 Bryan 再傳設定連結'), { code: 'key' });
-      if (r && r.status === 400) throw Object.assign(new Error('呢段文字伺服器讀唔到'), { code: 'bad' });
+      if (r && r.status === 401) throw Object.assign(new Error('密碼唔啱，請重新接駁 Mac mini'), { code: 'key' });
       tries++;
-      const quota = r && r.status === 429;
-      if (tries > (quota ? 4 : 6)) throw Object.assign(new Error(quota ? '今個月免費聲音額度可能用完，或者太多人同時用' : '連唔到聲音伺服器（網絡問題？）'), { code: quota ? 'quota' : 'net' });
-      status(quota ? '伺服器繁忙，等一陣再試…' : '網絡唔穩定，再試緊…');
-      await sleep(Math.min(30000, (quota ? 8000 : 2000) * tries));
+      if (tries >= 8) throw Object.assign(new Error(r ? 'Mac mini 整唔到呢段聲' : '連唔到 Mac mini（部 Mac 開咗未？有冇網？）'), { code: 'net' });
+      await sleep(Math.min(20000, 1500 * tries));
     }
+  }
+  // keep up to AHEAD_SECS of parts ready after `fromChunk`
+  pump(sid) {
+    if (this.pumping === sid) return; this.pumping = sid;
+    const plan = this.plan;
+    let next = this.chunkOf(A.cur);
+    const worker = async () => {
+      while (sid === this.session) {
+        let ahead = 0, i = this.chunkOf(A.cur);
+        for (; i < plan.length; i++) { if (!this.ready(plan[i]) && !plan[i].busy) break; ahead += plan[i].secs; }
+        if (i >= plan.length || ahead > AHEAD_SECS) { await sleep(3000); if (i >= plan.length) return; continue; }
+        const c = plan[i]; c.busy = true;
+        try { await this.fetchChunk(c, sid); }
+        catch (e) { c.busy = false; if (e.message === 'cancelled' || sid !== this.session) return; this.onFatal(e); return; }
+        c.busy = false;
+        this.onChunkReady(i);
+      }
+    };
+    for (let w = 0; w < WORKERS; w++) worker();
   }
 
-  /* ---- MediaSource mode: one continuous stream, no track changes (best for locked screen) ---- */
-  setupMSE() {
-    this.ms = new MS_CLASS();
-    if (window.ManagedMediaSource) audio.disableRemotePlayback = true;
-    this.msUrl = URL.createObjectURL(this.ms);
-    audio.src = this.msUrl;
-    const ms = this.ms;
-    this.sbReady = new Promise((ok, bad) => {
-      ms.addEventListener('sourceopen', () => {
-        try {
-          this.sb = ms.addSourceBuffer('audio/mpeg');
-          this.sb.mode = 'sequence';
-          this.sb.addEventListener('updateend', () => this.onUpdateEnd());
-          ok();
-        } catch (e) { bad(e); }
-      }, { once: true });
-    });
-  }
-  endTime() { const b = this.sb && this.sb.buffered; return b && b.length ? b.end(b.length - 1) : 0; }
-  async deliver(c, buf) {
-    if (this.mse) {
-      await this.sbReady;
-      if (!buf) { c.t0 = c.t1 = this.lastEnd || 0; this.appended.push(c); return; }
-      await new Promise((ok, bad) => { this.queue.push({ c, buf, ok, bad }); this.process(); });
-      this.kickPlay();
-    } else {
-      if (!buf) { c.empty = true; } else c.url = URL.createObjectURL(new Blob([buf], { type: 'audio/mpeg' }));
-      this.srcQueue.push(c);
-      if (this.waitingForData) this.playNextSrc();
-    }
-  }
-  process() {
-    if (!this.sb || this.sb.updating || this.appending || !this.queue.length) return;
-    const it = this.queue[0];
-    try {
-      it.c.t0 = this.lastEnd || 0;
-      this.appending = it;
-      this.sb.appendBuffer(it.buf);
-      this.queue.shift();
-    } catch (e) {
-      this.appending = null;
-      if (e.name === 'QuotaExceededError') { this.trim(true); setTimeout(() => this.process(), 800); }
-      else { this.queue.shift(); it.bad(e); }
-    }
-  }
-  onUpdateEnd() {
-    if (this.appending) {
-      const it = this.appending; this.appending = null;
-      it.c.t1 = this.endTime(); this.lastEnd = it.c.t1;
-      this.appended.push(it.c); it.ok();
-    }
-    if (this.wantEnd && !this.queue.length && !this.appending && this.ms && this.ms.readyState === 'open') {
-      try { this.ms.endOfStream(); } catch (e) { }
-    }
-    this.trim(false);
-    this.process();
-  }
-  trim(force) {
-    const sb = this.sb; if (!sb || sb.updating || !sb.buffered.length) return;
-    const ct = audio.currentTime, start = sb.buffered.start(0);
-    if (ct - start > (force ? 20 : 240)) { try { sb.remove(start, ct - (force ? 10 : 120)); } catch (e) { } }
-  }
-  kickPlay() { if (A.state === 'loading') { const p = audio.play(); if (p && p.catch) p.catch(() => { }); } }
-  finishStream() {
-    this.finished = true;
-    if (this.mse) { this.wantEnd = true; this.onUpdateEnd(); }
-    else if (this.waitingForData) this.playNextSrc();
-  }
-
-  /* ---- fallback mode (older phones): one MP3 file after another, silence while waiting ---- */
-  setupSrc() {
-    this.srcQueue = []; this.waitingForData = true;
-    audio.loop = true; audio.src = SILENCE_URL();     // keeps the audio session alive until speech arrives
-  }
-  playNextSrc() {
-    const c = this.srcQueue.shift();
-    if (!c) {
-      if (this.finished) { this.onEnded(true); return; }
-      this.waitingForData = true; this.cur = null;
-      audio.loop = true; this.switching = true; audio.src = SILENCE_URL(); this.switching = false;
-      const p = audio.play(); if (p && p.catch) p.catch(() => { });
-      return;
-    }
-    this.waitingForData = false;
-    if (c.empty) { this.cur = { chunk: c, frac: 1 }; this.reportSentence(c.to - 1); return this.playNextSrc(); }
-    this.cur = { chunk: c, frac: 0 };
-    audio.loop = false; this.switching = true; audio.src = c.url; this.switching = false;
-    audio.playbackRate = S.rate;
+  /* ---- playing ---- */
+  // Must be called from a tap so the phone lets audio start.
+  start(idx) {
+    this.bind();
+    this.stopAudio();
+    const sid = ++this.session;
+    this.ensurePlan();
+    this.waiting = true; this.seg = null; this.fatal = null;
+    audio.loop = true; audio.src = SILENCE_URL();          // unlock audio now, inside the tap
     const p = audio.play(); if (p && p.catch) p.catch(() => { });
-    this.prevSrcChunk && this.prevSrcChunk.url && URL.revokeObjectURL(this.prevSrcChunk.url);
-    this.prevSrcChunk = c;
+    setState('loading'); status('準備緊聲音…');
+    A.cur = idx;
+    const ci = this.chunkOf(idx);
+    (async () => {
+      // use saved parts straight away if they are there
+      for (let i = ci; i < Math.min(this.plan.length, ci + 400); i++) { if (!(await this.loadCached(this.plan[i]))) break; }
+      if (sid !== this.session) return;
+      this.pump(sid);
+      this.waitFor(ci, idx, sid);
+    })();
   }
-
-  /* ---- where are we? ---- */
-  locate() {
-    const ct = audio.currentTime;
-    if (this.mse) {
-      let c = null; for (const x of this.appended) { if (x.t0 <= ct + 0.01) c = x; else break; }
-      if (!c) return null;
-      const d = c.t1 - c.t0; return { chunk: c, frac: d > 0 ? Math.min(1, (ct - c.t0) / d) : 1 };
+  async waitFor(ci, idx, sid) {
+    while (sid === this.session && !this.ready(this.plan[ci])) await sleep(250);
+    if (sid !== this.session) return;
+    this.playFrom(ci, idx);
+  }
+  onChunkReady(i) { this.updateDownloadInfo(); }
+  // build one long file from consecutive ready parts starting at chunk ci, start at sentence idx
+  playFrom(ci, idx, keepTime) {
+    const plan = this.plan, parts = [], chunks = [];
+    let t = 0;
+    for (let i = ci; i < plan.length && this.ready(plan[i]) && t < SEG_MAX_SECS; i++) {
+      const c = plan[i]; c.t0 = t; t += c.dur || 0; c.t1 = t; chunks.push(c); if (c.blob) parts.push(c.blob);
     }
-    if (!this.cur || this.waitingForData) return this.cur;
-    const d = audio.duration; return { chunk: this.cur.chunk, frac: d > 0 && isFinite(d) ? Math.min(1, ct / d) : 0 };
+    if (!chunks.length) return;
+    if (!parts.length) {                       // only silent parts (symbols): skip over them
+      const last = chunks[chunks.length - 1];
+      if (last.to >= A.sentences.length) { finishBook(); return; }
+      return this.playFrom(this.chunkOf(last.to), last.to);
+    }
+    const old = this.seg;
+    this.seg = { ci, chunks, url: URL.createObjectURL(new Blob(parts, { type: 'audio/mpeg' })), dur: t, scale: 1, startAt: keepTime != null ? keepTime : this.timeOfSentence(chunks[0], idx) };
+    this.waiting = false; this.switching = true;
+    audio.loop = false; audio.src = this.seg.url; audio.playbackRate = S.rate;
+    try { audio.currentTime = this.seg.startAt; } catch (e) { }
+    const p = audio.play(); if (p && p.catch) p.catch(() => { if (A.state !== 'paused') setState('paused'); });
+    this.switching = false;
+    this.lastExtend = Date.now();
+    if (old) setTimeout(() => URL.revokeObjectURL(old.url), 3000);
   }
-  sentenceAt(c, frac) {
-    let acc = 0; const target = frac * c.total;
-    for (let k = 0; k < c.est.length; k++) { acc += c.est[k]; if (target < acc - 0.05) return c.from + k; }
-    return c.to - 1;
+  onMeta() {
+    const s = this.seg; if (!s || A.narrator !== this) return;
+    if (isFinite(audio.duration) && audio.duration > 1 && Math.abs(audio.duration - s.dur) / s.dur > 0.02) s.scale = audio.duration / s.dur;
+    if (s.startAt && Math.abs(audio.currentTime - s.startAt * s.scale) > 0.5) { try { audio.currentTime = s.startAt * s.scale; } catch (e) { } }
   }
-  timeOf(c, idx) { let acc = 0; for (let k = 0; k < idx - c.from; k++) acc += c.est[k]; return acc / c.total; }
+  timeOfSentence(c, idx) { let acc = 0; for (let k = 0; k < Math.max(0, idx - c.from); k++) acc += c.est[k]; return c.t0 + (c.t1 - c.t0) * acc / c.total; }
+  locate() {
+    const s = this.seg; if (!s || this.waiting) return null;
+    const ct = audio.currentTime / s.scale;
+    let c = s.chunks[0]; for (const x of s.chunks) { if (x.t0 <= ct + 0.01) c = x; else break; }
+    const d = c.t1 - c.t0, target = d > 0 ? (ct - c.t0) / d * c.total : 0;
+    let acc = 0;
+    for (let k = 0; k < c.est.length; k++) { acc += c.est[k]; if (target < acc - 0.05) return { c, idx: c.from + k, ct }; }
+    return { c, idx: c.to - 1, ct };
+  }
   onTime() {
     if (A.narrator !== this || A.state === 'idle') return;
     const loc = this.locate(); if (!loc) return;
-    this.cur = loc;
-    if (A.state === 'loading' && !audio.paused && (this.mse || !this.waitingForData)) setState('playing');
-    this.reportSentence(this.sentenceAt(loc.chunk, loc.frac));
-    this.kick();
+    if (A.state === 'loading' && !audio.paused) setState('playing');
+    if (loc.idx !== A.cur) onSentence(loc.idx); else checkSleep();
+    // while on screen, make the file longer when more parts have arrived
+    if (Date.now() - (this.lastExtend || 0) > 20000 && this.seg && this.seg.dur - loc.ct < 600) this.extend(false);
   }
-  reportSentence(i) { if (i !== A.cur) onSentence(i); else checkSleep(); }
-  onEnded(fromQueue) {
-    if (A.narrator !== this) return;
-    if (!this.mse && !fromQueue) { if (!this.waitingForData) this.playNextSrc(); return; }
-    if (this.finished && (this.mse || !this.srcQueue.length)) { onSentence(A.sentences.length - 1); finishBook(); }
+  // rebuild the long file so it includes newly ready parts, keeping the position
+  extend(force) {
+    const s = this.seg; if (!s || this.waiting || audio.paused) return;
+    const lastIdx = s.chunks[s.chunks.length - 1];
+    const nextI = this.plan.indexOf(lastIdx) + 1;
+    if (nextI >= this.plan.length || !this.ready(this.plan[nextI])) { this.lastExtend = Date.now(); return; }
+    const loc = this.locate(); if (!loc) return;
+    const ci = this.plan.indexOf(loc.c);
+    const within = loc.ct - loc.c.t0;
+    if (s.dur - loc.ct > (force ? 30 * 60 : 600)) { this.lastExtend = Date.now(); return; }   // enough already in the file
+    this.playFrom(ci, loc.c.from, within);
   }
-  // jump inside what's already loaded; otherwise restart from there
+  onEnded() {
+    if (A.narrator !== this || this.waiting || !this.seg) return;
+    const last = this.seg.chunks[this.seg.chunks.length - 1];
+    if (last.to >= A.sentences.length) { onSentence(A.sentences.length - 1); finishBook(); return; }
+    const ni = this.plan.indexOf(last) + 1;
+    if (this.ready(this.plan[ni])) { this.playFrom(ni, this.plan[ni].from); return; }
+    this.waiting = true; status('準備緊下一段聲…');
+    audio.loop = true; this.switching = true; audio.src = SILENCE_URL(); this.switching = false;
+    const p = audio.play(); if (p && p.catch) p.catch(() => { });
+    this.waitFor(ni, this.plan[ni].from, this.session);
+  }
+  pause() { audio.pause(); setState('paused'); }
+  resume() {
+    if (!this.seg && !this.waiting) { this.start(A.cur); return; }
+    const p = audio.play(); if (p && p.catch) p.catch(() => status('撳 ▶ 再試', true)); setState('playing');
+  }
+  stop() { this.session++; this.stopAudio(); setState('idle'); }
+  stopAudio() {
+    this.switching = true;
+    try { audio.pause(); } catch (e) { }
+    audio.removeAttribute('src'); try { audio.load(); } catch (e) { }
+    if (this.seg) URL.revokeObjectURL(this.seg.url);
+    this.seg = null; this.switching = false;
+  }
+  setRate(r) { audio.playbackRate = r; audio.defaultPlaybackRate = r; }
   jump(idx) {
-    if (this.mse && this.sb && this.sb.buffered.length) {
-      const c = this.appended.find(x => idx >= x.from && idx < x.to && x.t1 > x.t0);
-      if (c && c.t0 >= this.sb.buffered.start(0) - 0.05) {
-        audio.currentTime = c.t0 + (c.t1 - c.t0) * this.timeOf(c, idx) + 0.01;
-        onSentence(idx);
-        if (audio.paused) this.resume();
-        return;
-      }
+    const s = this.seg;
+    if (s && !this.waiting) {
+      const c = s.chunks.find(x => idx >= x.from && idx < x.to);
+      if (c) { try { audio.currentTime = this.timeOfSentence(c, idx) * s.scale + 0.01; } catch (e) { } onSentence(idx); if (audio.paused) this.resume(); return; }
     }
     this.start(idx);
   }
-  onMediaError() {
-    if (A.narrator !== this || !audio.getAttribute('src')) return;
-    if (this.mse) {   // this phone's stream player failed: switch to one-file-at-a-time mode and carry on
-      localStorage.setItem('reader.noMSE', '1');
-      this.start(A.cur);
-    } else { this.onFatal(new Error('播放出錯')); }
-  }
   onFatal(e) {
     console.warn(e);
-    if (e.message === 'cancelled') return;
-    this.teardown();
-    status(e.message + '。改用手機內置聲音（鎖機時可能會停）。', true);
-    A.forceDeviceThisSession = true;
-    A.narrator = deviceNarrator;
-    showEngineNote();
-    deviceNarrator.start(A.cur);
+    if (this.fatal) return; this.fatal = e;
+    this.session++;
+    try { audio.pause(); } catch (err) { }
+    setState('paused');
+    if (e.code === 'key') { S.key = ''; saveSettings(); showEngineNote(); }
+    status(e.message + '。撳 ▶ 再試。', true);
+    this.seg = null; this.waiting = false;
+  }
+
+  /* ---- download the whole book (plays offline, no Mac needed afterwards) ---- */
+  async download() {
+    this.ensurePlan();
+    const plan = this.plan;
+    for (const c of plan) await this.loadCached(c);
+    let done = plan.filter(c => this.ready(c)).length;
+    if (done === plan.length) { this.updateDownloadInfo(); return; }
+    this.downloading = true; this.updateDownloadInfo();
+    let i = 0, failed = null;
+    const worker = async () => {
+      while (this.downloading && i < plan.length && !failed) {
+        const c = plan[i++]; if (this.ready(c) || c.busy) continue;
+        c.busy = true;
+        try { await this.fetchChunk(c, 'dl'); } catch (e) { failed = e; }
+        c.busy = false; this.updateDownloadInfo();
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    this.downloading = false; this.updateDownloadInfo();
+    if (failed) status('下載停咗：' + failed.message, true);
+    else if (A.book) { A.book.downloaded = 1; saveProgress(true); }
+  }
+  progressOf() {
+    if (!this.plan) return null;
+    const n = this.plan.length, r = this.plan.filter(c => this.ready(c)).length;
+    return { n, r, pct: n ? Math.floor(100 * r / n) : 0 };
+  }
+  updateDownloadInfo() {
+    const el = $('dlInfo'); if (!el) return;
+    const p = this.progressOf(); if (!p) return;
+    el.textContent = this.downloading ? `下載緊… ${p.pct}%（${p.r}/${p.n} 段）` : p.r === p.n ? '✅ 成本書已經下載好，冇網、冇 Mac 都聽得。' : `已經準備好 ${p.pct}%`;
   }
 }
 
@@ -787,8 +789,7 @@ function fillVoices() {
   }
   $('mixEnglish').checked = S.mixEnglish;
   $('mixEnglish').onchange = () => { S.mixEnglish = $('mixEnglish').checked; saveSettings(); };
-  $('oldMode').checked = !!localStorage.getItem('reader.noMSE');
-  $('oldMode').onchange = () => { if ($('oldMode').checked) localStorage.setItem('reader.noMSE', '1'); else localStorage.removeItem('reader.noMSE'); };
+
   $('serverUrl').value = S.server; $('serverKey').value = S.key; $('forceDevice').checked = S.forceDevice;
   $('ver').textContent = VERSION;
   applyFont();
@@ -842,6 +843,16 @@ $('testVoice').onclick = async () => {
   const group = A.book ? A.book.group : 'yue';
   try { await playSample(S.voice[group], group); } catch (e) { alert('試聽失敗：' + e.message); }
 };
+
+/* ---- download the whole book ---- */
+$('dlBtn').onclick = async () => {
+  if (!useCloud()) { pasteSetup(); return; }
+  cloudNarrator.ensurePlan();
+  for (const c of cloudNarrator.plan.slice(0, 2000)) await cloudNarrator.loadCached(c);
+  cloudNarrator.updateDownloadInfo(); sheet('dlSheet', true);
+};
+$('dlStart').onclick = () => { if (!cloudNarrator.downloading) cloudNarrator.download(); };
+$('dlStop').onclick = () => { cloudNarrator.downloading = false; };
 
 /* ---- voice picker in the player: each person picks their own voice on their own phone ---- */
 $('voiceBtn').onclick = () => {

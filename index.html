@@ -106,6 +106,7 @@
       <button id="speedBtn">速度 1.0x</button>
       <button id="sleepBtn">定時 關</button>
       <button id="chapBtn">章節</button>
+      <button id="dlBtn">⬇️ 下載</button>
     </div>
     <div id="status" class="status"></div>
   </footer>
@@ -116,6 +117,17 @@
     <h2 id="voiceSheetTitle">揀聲音</h2>
     <p id="voiceNote" class="hint"></p>
     <div id="voiceList"></div>
+    <button class="big ghost" data-close>關閉</button>
+  </div>
+</div>
+
+<div id="dlSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>下載成本書</h2>
+    <p class="hint">下載好之後，冇網、Mac mini 熄咗、鎖機都可以聽。用 Wi-Fi 下載比較好。</p>
+    <p id="dlInfo" class="banner"></p>
+    <button class="big primary" id="dlStart">⬇️ 開始下載</button>
+    <button class="big" id="dlStop">暫停下載</button>
     <button class="big ghost" data-close>關閉</button>
   </div>
 </div>
@@ -156,7 +168,6 @@
     <label>English<select id="voice_eng"></select></label>
     <label>普通話<select id="voice_cmn"></select></label>
     <label class="check"><input type="checkbox" id="mixEnglish"> 中文書入面嘅英文句子用英文聲讀</label>
-    <label class="check"><input type="checkbox" id="oldMode"> 鎖機時會停？剔呢個，試另一種播放方式</label>
     <button class="big" id="testVoice">🔊 試聽</button>
   </div>
   <div class="card">
