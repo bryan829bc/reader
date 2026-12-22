@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.1.2';
+const VERSION = '2.1.3';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -40,15 +40,23 @@ const useCloud = () => !!(S.server && S.key && !S.forceDevice);
 // One-time setup link from Bryan: .../#setup=<base64url {"u":server,"k":key}>
 // Setup link from Bryan: .../#setup=<base64url {"u":server,"k":key}>.
 // iPhone home-screen apps keep their own storage apart from Safari, so the link can also be pasted inside the app.
-function applySetupCode(text) {
-  const m = String(text || '').trim().match(/(?:#setup=)?([A-Za-z0-9_\-+\/]{16,}={0,2})\s*$/);
-  if (!m) return false;
+function decodeSetup(code) {
   try {
-    const j = JSON.parse(decodeURIComponent(escape(atob(m[1].replace(/-/g, '+').replace(/_/g, '/')))));
-    if (!j.u || !j.k || !/^https?:\/\//.test(j.u)) return false;
-    S.server = String(j.u).replace(/\/+$/, ''); S.key = String(j.k); S.forceDevice = false; saveSettings();
-    return true;
-  } catch (e) { return false; }
+    const b = code.replace(/-/g, '+').replace(/_/g, '/');
+    const j = JSON.parse(decodeURIComponent(escape(atob(b + '==='.slice((b.length + 3) % 4)))));
+    return j && j.u && j.k && /^https?:\/\//.test(j.u) ? j : null;
+  } catch (e) { return null; }
+}
+function applySetupCode(text) {
+  text = String(text || '');
+  const cands = [];
+  const m = text.match(/#setup=([A-Za-z0-9_\-+\/]+=*)/); if (m) cands.push(m[1]);
+  (text.match(/[A-Za-z0-9_\-+\/]{40,}=*/g) || []).forEach(x => cands.push(x));
+  for (const c of cands) {
+    const j = decodeSetup(c);
+    if (j) { S.server = String(j.u).trim().replace(/\/+$/, ''); S.key = String(j.k).trim(); S.forceDevice = false; saveSettings(); return true; }
+  }
+  return false;
 }
 function readSetupLink() {
   if (!/^#setup=/.test(location.hash)) return false;
@@ -639,6 +647,7 @@ async function renderHome() {
   if (!useCloud()) banner.push('⚠️ 未接駁聲音伺服器：而家讀書係手機內置聲（電腦聲），鎖機可能會停。Bryan 喺 Mac mini 裝好伺服器之後，用佢傳嘅設定連結打開一次，就會變自然人聲。');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios && !navigator.standalone && !localStorage.getItem('reader.iosTip')) banner.push('小貼士：喺 Safari 撳「分享」→「加至主畫面」，以後好似 App 咁用。');
+  if (banner.length) banner.push(`（版本 ${VERSION}）`);
   $('banner').innerHTML = banner.map(esc).join('<br>') + (!useCloud() || A.serverDown ? '<button class="big primary" id="pasteSetupBtn">📋 貼上設定連結</button>' : '');
   $('banner').classList.toggle('hidden', !banner.length && !A.serverDown);
   const pb = $('pasteSetupBtn'); if (pb) pb.onclick = pasteSetup;
@@ -669,7 +678,10 @@ async function openBook(id) {
 }
 function showEngineNote() {
   const n = $('engineNote');
-  if (!useCloud() || A.forceDeviceThisSession) { n.textContent = '⚠️ 而家用緊手機內置聲（電腦聲），鎖機可能會停。自然人聲要先接駁 Mac mini 聲音伺服器。'; n.classList.remove('hidden'); }
+  if (!useCloud() || A.forceDeviceThisSession || A.serverDown) {
+    n.innerHTML = '⚠️ 而家用緊手機內置聲（電腦聲），鎖機可能會停。自然人聲要先接駁 Mac mini。 <button id="noteConnect">📋 接駁</button>';
+    n.classList.remove('hidden'); $('noteConnect').onclick = pasteSetup;
+  }
   else n.classList.add('hidden');
 }
 $('backHome').onclick = () => { if (A.narrator && A.state !== 'idle') { saveProgress(true); } show('home'); renderHome(); };
@@ -800,7 +812,7 @@ $('saveServer').onclick = async () => {
     $('serverState').textContent = r.ok ? '✅ 伺服器正常' : r.status === 401 ? '❌ 密碼唔啱' : `❌ 出錯（${r.status}）`;
   } catch (e) { $('serverState').textContent = '❌ 連唔到伺服器'; }
 };
-$('pasteSetup2').onclick = async () => { await pasteSetup(); fillVoices(); show('settings'); };
+$('pasteSetup2').onclick = () => pasteSetup();
 $('shareSetup').onclick = async () => {
   if (!S.server || !S.key) { $('serverState').textContent = '先填好伺服器網址同密碼'; return; }
   const code = btoa(unescape(encodeURIComponent(JSON.stringify({ u: S.server, k: S.key })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -836,6 +848,14 @@ $('voiceBtn').onclick = () => {
   const group = A.book ? A.book.group : 'yue';
   const name = { yue: '廣東話', eng: 'English', cmn: '普通話' }[group];
   $('voiceSheetTitle').textContent = `揀${name}聲音`;
+  if (!useCloud() || A.serverDown) {
+    $('voiceNote').className = 'banner';
+    $('voiceNote').textContent = '而家未接駁 Mac mini，所以只有 iPhone 內置一把聲（電腦聲），揀邊個名都係同一把聲。接駁之後先有曉曼、曉佳、雲龍等自然人聲揀。';
+    $('voiceList').innerHTML = '<button class="big primary" id="voiceConnect">📋 接駁 Mac mini 自然人聲</button>';
+    $('voiceConnect').onclick = () => { sheet('voiceSheet', false); pasteSetup(); };
+    sheet('voiceSheet', true);
+    return;
+  }
   $('voiceList').innerHTML = VOICES[group].map(x => `<div class="voiceRow${x[0] === S.voice[group] ? ' on' : ''}" data-v="${x[0]}">
       <button class="pick">${esc(voiceLabel(x))}${x[0] === S.voice[group] ? '　✓' : ''}</button><button class="try" aria-label="試聽"${useCloud() ? '' : ' disabled'}>${useCloud() ? '▶ 試聽' : '未接駁'}</button></div>`).join('');
   $('voiceNote').textContent = useCloud() ? '' : '⚠️ 未接駁 Mac mini 聲音伺服器。而家讀書用緊 iPhone 內置聲（電腦聲），呢度嘅自然人聲要接駁咗先用到。';
@@ -852,32 +872,47 @@ $('voiceBtn').onclick = () => {
   sheet('voiceSheet', true);
 };
 
-async function pasteSetup() {
-  let text = '';
-  try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (e) { }
-  if (!applySetupCode(text)) {
-    text = prompt('貼上 Bryan 傳嘅設定連結（長撳輸入格 → 貼上）：') || '';
-    if (!text.trim()) return;
-    if (!applySetupCode(text)) { alert('呢條唔係設定連結，請再複製一次。'); return; }
-  }
-  A.serverDown = false;
-  busy('測試緊 Mac mini 聲音伺服器…');
-  let res = 'down';
-  if (await serverAlive()) {
+function pasteSetup() {
+  $('setupText').value = ''; $('setupResult').innerHTML = ''; $('setupTry').classList.add('hidden');
+  sheet('setupSheet', true);
+}
+$('setupFromClip').onclick = async () => {
+  try { $('setupText').value = await navigator.clipboard.readText(); } catch (e) { $('setupResult').innerHTML = '<p>讀唔到剪貼簿：請長按上面個格 → 貼上。</p>'; }
+};
+$('setupGo').onclick = async () => {
+  const out = $('setupResult'), line = (ok, t) => `<p class="${ok ? 'ok' : 'bad'}">${ok ? '✅' : '❌'} ${esc(t)}</p>`;
+  let html = '';
+  $('setupTry').classList.add('hidden');
+  if (!applySetupCode($('setupText').value)) { out.innerHTML = line(false, '1. 呢段唔係設定連結。請由 Mac 桌面「朗讀 Reader 設定連結」檔案或者 WhatsApp 複製成條連結。'); return; }
+  html += line(true, '1. 讀到設定：' + S.server.replace(/^https:\/\//, ''));
+  out.innerHTML = html + '<p>⏳ 連緊 Mac mini…</p>';
+  if (!(await serverAlive())) { A.serverDown = true; out.innerHTML = html + line(false, '2. 連唔到 Mac mini：睇吓部 Mac 有冇開住、有冇網、Tailscale 有冇開住。'); renderHome(); return; }
+  html += line(true, '2. 連到 Mac mini');
+  out.innerHTML = html + '<p>⏳ 試緊整聲…</p>';
+  let r = null;
+  try { r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: [{ voice: 'zh-HK-HiuMaanNeural', text: '你好，已經接駁好，可以用自然人聲讀書喇。' }] }) }); } catch (e) { }
+  if (r && r.status === 401) { S.key = ''; saveSettings(); renderHome(); showEngineNote(); }
+  if (!r || r.status === 401) { out.innerHTML = html + line(false, r ? '3. 密碼唔啱：請用 Mac 桌面檔案入面嘅原版連結。' : '3. 連線中斷，再撳一次「接駁」。'); return; }
+  if (!r.ok) { out.innerHTML = html + line(true, '3. 密碼啱') + line(false, `4. Mac mini 整唔到聲（${r.status}）：可能微軟語音服務暫時有問題。`); return; }
+  const blob = await r.blob();
+  A.serverDown = false; A.forceDeviceThisSession = false; sessionStorage.setItem('reader.setupOk', '1'); showEngineNote();
+  out.innerHTML = html + line(true, '3. 密碼啱') + line(true, '4. 整到自然人聲，接駁完成！');
+  $('setupTry').classList.remove('hidden');
+  $('setupTry').onclick = () => { const a = new Audio(URL.createObjectURL(blob)); a.play(); };
+  renderHome();
+};
+// On start: check the Mac is reachable and the password still works, so the warnings tell the truth.
+if (useCloud()) (async () => {
+  let ok = await serverAlive();
+  if (ok) {
     try {
       const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: [{ voice: 'zh-HK-HiuMaanNeural', text: '測試' }] }) });
-      res = r.ok ? 'ok' : r.status === 401 ? 'key' : 'tts';
-    } catch (e) { res = 'down'; }
+      if (r.status === 401) { S.key = ''; saveSettings(); }
+    } catch (e) { }
   }
-  busy();
-  A.serverDown = res === 'down';
-  if (res === 'ok') sessionStorage.setItem('reader.setupOk', '1');
-  await renderHome();
-  if (res === 'down') alert('設定已經存咗，但係而家連唔到 Mac mini。睇吓部 Mac 有冇開住同連住網。');
-  if (res === 'key') alert('連到 Mac mini，但係密碼唔啱。請喺 Mac 桌面「朗讀 Reader 設定連結」個檔案複製原版連結再試。');
-  if (res === 'tts') alert('連到 Mac mini，但係佢而家整唔到聲（微軟語音服務有問題？）。遲啲再試。');
-}
-if (useCloud()) serverAlive().then(ok => { A.serverDown = !ok; if (!ok || document.getElementById('home').classList.contains('active')) renderHome(); });
+  A.serverDown = useCloud() && !ok;
+  renderHome(); showEngineNote();
+})();
 
 /* ====================== install / start ====================== */
 let installEvt = null;

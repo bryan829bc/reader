@@ -61,6 +61,19 @@
   </div>
 </div>
 
+<div id="setupSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>接駁 Mac mini 自然人聲</h2>
+    <p class="hint">長按下面個格 → 貼上設定連結，再撳「接駁」。</p>
+    <textarea id="setupText" rows="4" placeholder="https://bryan829bc.github.io/reader/#setup=..." autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    <button class="big" id="setupFromClip">📋 從剪貼簿貼上</button>
+    <button class="big primary" id="setupGo">接駁</button>
+    <div id="setupResult" class="setupResult"></div>
+    <button class="big hidden" id="setupTry">▶ 試聽曉曼</button>
+    <button class="big ghost" data-close>關閉</button>
+  </div>
+</div>
+
 <div id="busy" class="sheet hidden"><div class="sheetBody center"><div class="spinner"></div><p id="busyText">處理緊…</p></div></div>
 
 <!-- ============ 播放 PLAYER ============ -->
