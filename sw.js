@@ -1,5 +1,5 @@
 /* 朗讀 Reader service worker: app works offline; books and audio live in IndexedDB. */
-const CACHE = 'reader-v2.1.1';
+const CACHE = 'reader-v2.1.2';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'extract.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
   'vendor/pdf.min.js', 'vendor/pdf.worker.min.js', 'vendor/jszip.min.js', 'vendor/Readability.js'];

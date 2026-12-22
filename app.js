@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.1.1';
+const VERSION = '2.1.2';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -38,15 +38,35 @@ function saveSettings() { localStorage.setItem('reader.settings', JSON.stringify
 const useCloud = () => !!(S.server && S.key && !S.forceDevice);
 
 // One-time setup link from Bryan: .../#setup=<base64url {"u":server,"k":key}>
-(function readSetupLink() {
-  const m = location.hash.match(/^#setup=([\w\-]+={0,2})/);
-  if (!m) return;
+// Setup link from Bryan: .../#setup=<base64url {"u":server,"k":key}>.
+// iPhone home-screen apps keep their own storage apart from Safari, so the link can also be pasted inside the app.
+function applySetupCode(text) {
+  const m = String(text || '').trim().match(/(?:#setup=)?([A-Za-z0-9_\-+\/]{16,}={0,2})\s*$/);
+  if (!m) return false;
   try {
     const j = JSON.parse(decodeURIComponent(escape(atob(m[1].replace(/-/g, '+').replace(/_/g, '/')))));
-    if (j.u && j.k) { S.server = String(j.u).replace(/\/+$/, ''); S.key = String(j.k); S.forceDevice = false; saveSettings(); sessionStorage.setItem('reader.setupOk', '1'); }
-  } catch (e) { }
+    if (!j.u || !j.k || !/^https?:\/\//.test(j.u)) return false;
+    S.server = String(j.u).replace(/\/+$/, ''); S.key = String(j.k); S.forceDevice = false; saveSettings();
+    return true;
+  } catch (e) { return false; }
+}
+function readSetupLink() {
+  if (!/^#setup=/.test(location.hash)) return false;
+  const ok = applySetupCode(location.hash);
+  if (ok) sessionStorage.setItem('reader.setupOk', '1');
   history.replaceState(null, '', location.pathname + location.search);
-})();
+  return ok;
+}
+readSetupLink();
+window.addEventListener('hashchange', () => { if (readSetupLink()) { A.serverDown = false; renderHome(); } });
+async function serverAlive() {
+  if (!S.server) return false;
+  try {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000);
+    const r = await fetch(S.server + '/health', { signal: ctl.signal, cache: 'no-store' }); clearTimeout(t);
+    return r.ok;
+  } catch (e) { return false; }
+}
 
 /* ====================== tiny helpers ====================== */
 const $ = id => document.getElementById(id);
@@ -614,12 +634,14 @@ async function renderHome() {
       <div class="bar"><i style="width:${pct}%"></i></div></div><button class="del" data-del="${esc(b.id)}" aria-label="刪除">🗑</button></div>`;
   }).join('');
   const banner = [];
-  if (sessionStorage.getItem('reader.setupOk')) { banner.push('✅ 聲音伺服器設定好咗，可以開始用。'); sessionStorage.removeItem('reader.setupOk'); }
+  if (sessionStorage.getItem('reader.setupOk')) { banner.push('✅ 已接駁 Mac mini 聲音伺服器，可以用自然人聲。'); sessionStorage.removeItem('reader.setupOk'); }
+  if (useCloud() && A.serverDown) banner.push('⚠️ 連唔到 Mac mini 聲音伺服器（部 Mac 熄咗或者斷咗網？）。而家會用手機內置聲。');
   if (!useCloud()) banner.push('⚠️ 未接駁聲音伺服器：而家讀書係手機內置聲（電腦聲），鎖機可能會停。Bryan 喺 Mac mini 裝好伺服器之後，用佢傳嘅設定連結打開一次，就會變自然人聲。');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (ios && !navigator.standalone && !localStorage.getItem('reader.iosTip')) banner.push('小貼士：喺 Safari 撳「分享」→「加至主畫面」，以後好似 App 咁用。');
-  $('banner').innerHTML = banner.map(esc).join('<br>');
-  $('banner').classList.toggle('hidden', !banner.length);
+  $('banner').innerHTML = banner.map(esc).join('<br>') + (!useCloud() || A.serverDown ? '<button class="big primary" id="pasteSetupBtn">📋 貼上設定連結</button>' : '');
+  $('banner').classList.toggle('hidden', !banner.length && !A.serverDown);
+  const pb = $('pasteSetupBtn'); if (pb) pb.onclick = pasteSetup;
 }
 $('bookList').addEventListener('click', async e => {
   const del = e.target.closest('[data-del]');
@@ -778,6 +800,7 @@ $('saveServer').onclick = async () => {
     $('serverState').textContent = r.ok ? '✅ 伺服器正常' : r.status === 401 ? '❌ 密碼唔啱' : `❌ 出錯（${r.status}）`;
   } catch (e) { $('serverState').textContent = '❌ 連唔到伺服器'; }
 };
+$('pasteSetup2').onclick = async () => { await pasteSetup(); fillVoices(); show('settings'); };
 $('shareSetup').onclick = async () => {
   if (!S.server || !S.key) { $('serverState').textContent = '先填好伺服器網址同密碼'; return; }
   const code = btoa(unescape(encodeURIComponent(JSON.stringify({ u: S.server, k: S.key })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -828,6 +851,33 @@ $('voiceBtn').onclick = () => {
   });
   sheet('voiceSheet', true);
 };
+
+async function pasteSetup() {
+  let text = '';
+  try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (e) { }
+  if (!applySetupCode(text)) {
+    text = prompt('貼上 Bryan 傳嘅設定連結（長撳輸入格 → 貼上）：') || '';
+    if (!text.trim()) return;
+    if (!applySetupCode(text)) { alert('呢條唔係設定連結，請再複製一次。'); return; }
+  }
+  A.serverDown = false;
+  busy('測試緊 Mac mini 聲音伺服器…');
+  let res = 'down';
+  if (await serverAlive()) {
+    try {
+      const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: [{ voice: 'zh-HK-HiuMaanNeural', text: '測試' }] }) });
+      res = r.ok ? 'ok' : r.status === 401 ? 'key' : 'tts';
+    } catch (e) { res = 'down'; }
+  }
+  busy();
+  A.serverDown = res === 'down';
+  if (res === 'ok') sessionStorage.setItem('reader.setupOk', '1');
+  await renderHome();
+  if (res === 'down') alert('設定已經存咗，但係而家連唔到 Mac mini。睇吓部 Mac 有冇開住同連住網。');
+  if (res === 'key') alert('連到 Mac mini，但係密碼唔啱。請喺 Mac 桌面「朗讀 Reader 設定連結」個檔案複製原版連結再試。');
+  if (res === 'tts') alert('連到 Mac mini，但係佢而家整唔到聲（微軟語音服務有問題？）。遲啲再試。');
+}
+if (useCloud()) serverAlive().then(ok => { A.serverDown = !ok; if (!ok || document.getElementById('home').classList.contains('active')) renderHome(); });
 
 /* ====================== install / start ====================== */
 let installEvt = null;
