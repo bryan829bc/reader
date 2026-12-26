@@ -122,11 +122,6 @@
   <header class="top slim">
     <button class="icon" id="backHome" aria-label="返回">‹</button>
     <h1 id="bookTitle" class="ellipsis">—</h1>
-    <div class="langRow" id="langRow" aria-label="語言">
-      <button data-group="yue">粵</button>
-      <button data-group="eng">EN</button>
-      <button data-group="cmn">普</button>
-    </div>
     <button class="icon small" id="fontBtn" aria-label="字體">Aa</button>
   </header>
   <div id="engineNote" class="note hidden"></div>
@@ -138,16 +133,16 @@
       <span id="timeLeft"></span>
     </div>
     <div class="mainBtns">
-      <button class="round" id="chapBtn" aria-label="章節">☰<small>章節</small></button>
       <button class="round" id="prevBtn" aria-label="退後 15 秒">↺<small>15 秒</small></button>
       <button class="round play" id="playBtn" aria-label="播放">▶</button>
       <button class="round" id="nextBtn" aria-label="向前 15 秒">↻<small>15 秒</small></button>
     </div>
     <div class="subBtns">
-      <button id="voiceBtn">🗣 聲音</button>
-      <button id="speedBtn">速度 1.0x</button>
-      <button id="sleepBtn">定時 關</button>
-      <button id="dlBtn">⬇️ 下載</button>
+      <button id="chapBtn"><b>☰</b><span>章節</span></button>
+      <button id="voiceBtn"><b id="voiceBtnLang">粵</b><span id="voiceBtnName">聲音</span></button>
+      <button id="speedBtn"><b id="speedBtnVal">1x</b><span>速度</span></button>
+      <button id="sleepBtn"><b>⏾</b><span id="sleepBtnText">定時 關</span></button>
+      <button id="dlBtn"><b>⬇︎</b><span>下載</span></button>
     </div>
     <div id="status" class="status"></div>
   </footer>
@@ -170,10 +165,32 @@
 
 <div id="voiceSheet" class="sheet hidden" role="dialog">
   <div class="sheetBody">
-    <h2 id="voiceSheetTitle">揀聲音</h2>
+    <h2>聲音</h2>
+    <p class="hint">呢本書用咩語言讀</p>
+    <div class="langRow wide" id="langRow" aria-label="語言">
+      <button data-group="yue">粵 廣東話</button>
+      <button data-group="eng">EN 英文</button>
+      <button data-group="cmn">普 普通話</button>
+    </div>
+    <p class="hint" id="voiceSheetTitle">揀聲音</p>
     <p id="voiceNote" class="hint"></p>
     <div id="voiceList"></div>
-    <button class="big ghost" data-close>關閉</button>
+    <button class="big ghost" data-close>完成</button>
+  </div>
+</div>
+
+<div id="speedSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>語速 <span id="speedNow" class="speedNow">1x</span></h2>
+    <p class="hint">向左拉慢啲，向右拉快啲。</p>
+    <div class="speedRow">
+      <button class="round mini" id="speedDown" aria-label="慢少少">−</button>
+      <input type="range" id="speedRange" min="0.5" max="3" step="0.05" value="1" aria-label="語速">
+      <button class="round mini" id="speedUp" aria-label="快少少">＋</button>
+    </div>
+    <div class="speedTicks"><span>0.5x</span><span>1x</span><span>1.5x</span><span>2x</span><span>2.5x</span><span>3x</span></div>
+    <button class="big" id="speedReset">回復正常 1x</button>
+    <button class="big ghost" data-close>完成</button>
   </div>
 </div>
 

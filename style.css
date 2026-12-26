@@ -109,7 +109,7 @@ button.icon.small{font-size:18px;min-width:40px;padding:4px 6px;color:var(--mut)
 .controls{padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
 .progressRow{font-size:13px}
 .round small{display:block;font-size:11px;margin-top:-2px}
-#chapBtn{font-size:22px;line-height:1.1}
+
 .status.empty{min-height:0;margin:0}
 .grid2 button.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:700}
 .s .w{border-radius:4px;transition:background-color .12s}
@@ -128,3 +128,30 @@ button.icon.small{font-size:18px;min-width:40px;padding:4px 6px;color:var(--mut)
 .pinPad button{font-size:28px;padding:16px 0;border-radius:18px}
 .pinPad button.ghost{font-size:18px}
 .round{line-height:1.05}
+
+/* ---------- 2.6 player: play in the middle, one row of settings ---------- */
+.mainBtns{gap:26px}
+.subBtns{gap:2px;margin-top:2px}
+.subBtns button{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 2px;border-radius:14px;font-size:12px;line-height:1.2}
+.subBtns button b{font-size:18px;font-weight:600;color:var(--txt);max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.subBtns button span{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.subBtns button:active{background:var(--card)}
+.langRow.wide{display:grid;grid-template-columns:repeat(3,1fr);padding:4px;margin:4px 0 14px}
+.langRow.wide button{font-size:16px;padding:10px 4px}
+/* every sheet: a close button that stays at the top while the list scrolls */
+.sheetTop{position:sticky;top:-16px;z-index:3;display:flex;align-items:center;gap:10px;background:var(--bg);margin:-16px -16px 4px;padding:12px 12px 8px 16px;border-bottom:1px solid transparent}
+.sheetTop h2{flex:1;margin:0}
+.sheetX{flex:none;width:44px;height:44px;border-radius:50%;padding:0;font-size:20px;background:var(--card2)}
+.sheetBody.pin .sheetTop h2{padding-left:54px}
+/* speed bar */
+.speedNow{color:var(--acc2);margin-left:6px}
+.speedRow{display:flex;align-items:center;gap:12px;margin:14px 0 4px}
+.round.mini{width:48px;height:48px;font-size:26px;flex:none}
+#speedRange{flex:1;height:44px;accent-color:var(--acc);-webkit-appearance:none;appearance:none;background:transparent}
+#speedRange::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:var(--line)}
+#speedRange::-webkit-slider-thumb{-webkit-appearance:none;width:32px;height:32px;border-radius:50%;background:var(--acc);border:3px solid #fff;margin-top:-12px}
+#speedRange::-moz-range-track{height:8px;border-radius:4px;background:var(--line)}
+#speedRange::-moz-range-thumb{width:28px;height:28px;border-radius:50%;background:var(--acc);border:3px solid #fff}
+.speedTicks{display:flex;justify-content:space-between;font-size:12px;color:var(--mut);margin:0 60px 6px}
+.voiceRow .try.wait{opacity:.7}
+.voiceRow .try.bad{color:var(--bad)}

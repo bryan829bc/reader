@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.5.1';
+const VERSION = '2.6.0';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -17,13 +17,14 @@ const VOICES = {
         ['en-US-GuyNeural', 'Guy', 'm', '美式'], ['en-US-ChristopherNeural', 'Christopher', 'm', '美式']],
   cmn: [['zh-CN-XiaoxiaoNeural', '曉曉', 'f', '內地'], ['zh-CN-XiaoyiNeural', '曉伊', 'f', '內地'], ['zh-TW-HsiaoChenNeural', '曉臻', 'f', '台灣'],
         ['zh-TW-HsiaoYuNeural', '曉雨', 'f', '台灣'], ['zh-CN-YunxiNeural', '雲希', 'm', '內地'], ['zh-CN-YunjianNeural', '雲健', 'm', '內地'],
-        ['zh-CN-YunyangNeural', '雲揚（新聞）', 'm', '內地'], ['zh-TW-YunJheNeural', '雲哲', 'm', '台灣']],
+        ['zh-CN-YunyangNeural', '雲揚（新聞）', 'm', '內地']],   // 雲哲 (zh-TW-YunJhe) left out: Microsoft gave no audio twice on 27/12/2026
 };
 const VARIANTS = { low: '-12Hz' };
 function voiceSeg(id) { const [voice, v] = String(id).split('~'); return v && VARIANTS[v] ? { voice, pitch: VARIANTS[v] } : { voice }; }
 const voiceLabel = x => `${x[2] === 'f' ? '♀ 女聲' : '♂ 男聲'}　${x[1]}（${x[3]}）`;
 const DEVICE_LANG = { yue: 'zh-HK', eng: 'en-GB', cmn: 'zh-CN' };
-const SPEEDS = [0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5, 3.0];
+const RATE_MIN = 0.5, RATE_MAX = 3;
+const fmtRate = r => (Math.round(r * 100) / 100).toString().replace(/^(\d)$/, '$1') + 'x';
 
 /* ====================== settings ====================== */
 const DEFAULTS = { server: '', key: '', forceDevice: false, mixEnglish: true, font: 22, face: 'serif', lh: 'std', theme: 'dark', rate: 1.0,
@@ -485,7 +486,7 @@ class CloudNarrator {
     try { audio.pause(); } catch (err) { }
     setState('paused');
     if (e.code === 'key') { S.key = ''; saveSettings(); showEngineNote(); }
-    status(e.message + '。撳 ▶ 再試。', true);
+    status(e.message + '。撳 ▶ 再試，或者撳「聲音」轉另一把聲。', true);
     this.seg = null; this.waiting = false;
   }
 
@@ -496,7 +497,7 @@ class CloudNarrator {
       const b = book || A.book, plan = book ? buildPlan(sentences, b.group, b.chapters) : this.ensurePlan();
       const job = 'b' + (await hashKey(b.id + '|' + JSON.stringify(plan.map(c => c.segs)))).slice(0, 24);
       const r = await fetch(S.server + '/prepare', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key },
-        body: JSON.stringify({ job, parts: plan.filter(c => c.segs.length).map(c => c.segs) }) });
+        body: JSON.stringify({ job, book: String((Acct.get() || {}).id || '') + ':' + b.id, parts: plan.filter(c => c.segs.length).map(c => c.segs) }) });
       if (!book) this.job = job;
       return r.ok ? await r.json() : null;
     } catch (e) { return null; }
@@ -801,6 +802,16 @@ window.addEventListener('pagehide', () => saveProgress(true));
 /* ====================== views ====================== */
 function show(id) { document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === id)); window.scrollTo(0, 0); }
 function sheet(id, on) { $(id).classList.toggle('hidden', !on); }
+// every sheet gets a ✕ at the top that stays in view while a long list scrolls
+document.querySelectorAll('.sheet').forEach(sh => {
+  if (sh.id === 'busy') return;
+  const body = sh.querySelector('.sheetBody'), bar = document.createElement('div'), x = document.createElement('button');
+  bar.className = 'sheetTop';
+  x.className = 'sheetX'; x.type = 'button'; x.setAttribute('aria-label', '關閉'); x.textContent = '✕';
+  x.onclick = () => { if (sh.id === 'pinSheet') sh.querySelector('[data-k="x"]').click(); else sh.classList.add('hidden'); };
+  const h = body.firstElementChild && body.firstElementChild.tagName === 'H2' ? body.firstElementChild : document.createElement('h2');
+  bar.append(h, x); body.insertBefore(bar, body.firstChild);
+});
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => b.closest('.sheet').classList.add('hidden'));
 document.querySelectorAll('.sheet').forEach(sh => sh.addEventListener('click', e => { if (e.target === sh && sh.id !== 'busy') sh.classList.add('hidden'); }));
 function busy(msg) { if (msg) { $('busyText').textContent = msg; sheet('busy', true); } else sheet('busy', false); }
@@ -859,6 +870,7 @@ async function openBook(id) {
   if (meta.group === 'eng' && meta.textGroup !== 'eng') { meta.group = meta.textGroup; langNote = `呢本書主要係中文，已經自動轉咗做${meta.group === 'cmn' ? '國語' : '廣東話'}。`; DB.put('books', meta).catch(() => { }); }
   $('bookTitle').textContent = meta.title;
   document.querySelectorAll('#langRow button').forEach(b => b.classList.toggle('on', b.dataset.group === meta.group));
+  updateVoiceBtn();
   renderText(A.cur); highlight(A.cur); updateProgress(); setState('idle'); showEngineNote();
   status(langNote || (A.cur > 0 ? '撳 ▶ 由上次讀到嘅地方繼續' : '撳 ▶ 開始朗讀'));
   $('chapBtn').classList.toggle('hidden', (meta.chapters || []).length < 2);
@@ -866,6 +878,7 @@ async function openBook(id) {
   mediaMeta(true);
 }
 function showEngineNote() {
+  if (typeof updateVoiceBtn === "function" && A.book) updateVoiceBtn();
   const n = $('engineNote');
   if (!useCloud() || A.forceDeviceThisSession || A.serverDown) {
     n.innerHTML = '⚠️ 而家用緊手機內置聲（電腦聲），鎖機可能會停。自然人聲要先接駁 Mac mini。 <button id="noteConnect">📋 接駁</button>';
@@ -886,16 +899,34 @@ document.querySelectorAll('#langRow button').forEach(b => b.onclick = async () =
   if (!A.book || A.book.group === b.dataset.group) return;
   A.book.group = b.dataset.group;
   document.querySelectorAll('#langRow button').forEach(x => x.classList.toggle('on', x === b));
+  updateVoiceBtn(); renderVoiceSheet();
   await saveProgress(true); restartIfPlaying();
 });
-function updateSpeedBtn() { $('speedBtn').textContent = `速度 ${S.rate.toFixed(2).replace(/0$/, '')}x`; }
-$('speedBtn').onclick = () => {
-  const i = SPEEDS.findIndex(x => Math.abs(x - S.rate) < 0.01);
-  S.rate = SPEEDS[(i + 1) % SPEEDS.length]; saveSettings(); updateSpeedBtn(); updateProgress();
-  if (A.narrator) A.narrator.setRate(S.rate);
-};
+const GROUP_SHORT = { yue: '粵', eng: 'EN', cmn: '普' }, GROUP_NAME = { yue: '廣東話', eng: 'English', cmn: '普通話' };
+function updateVoiceBtn() {
+  const g = A.book ? A.book.group : 'yue', v = VOICES[g].find(x => x[0] === S.voice[g]);
+  $('voiceBtnLang').textContent = GROUP_SHORT[g];
+  $('voiceBtnName').textContent = useCloud() && !A.serverDown && v ? v[1] : '聲音';
+}
+function updateSpeedBtn() { $('speedBtnVal').textContent = fmtRate(S.rate); $('speedNow').textContent = fmtRate(S.rate); $('speedRange').value = S.rate; }
+let rateTimer = null;
+function setRate(r, now) {
+  S.rate = Math.min(RATE_MAX, Math.max(RATE_MIN, Math.round(r * 20) / 20));
+  updateSpeedBtn(); updateProgress();
+  if (sampleAudio) sampleAudio.playbackRate = S.rate;
+  clearTimeout(rateTimer);
+  // phone voice restarts the sentence on every change, so wait until the finger stops
+  const apply = () => { saveSettings(); if (A.narrator) A.narrator.setRate(S.rate); };
+  if (now || A.narrator === cloudNarrator) apply(); else rateTimer = setTimeout(apply, 450);
+}
+$('speedBtn').onclick = () => { updateSpeedBtn(); sheet('speedSheet', true); };
+$('speedRange').oninput = e => setRate(+e.target.value);
+$('speedRange').onchange = e => setRate(+e.target.value, true);
+$('speedDown').onclick = () => setRate(S.rate - 0.05, true);
+$('speedUp').onclick = () => setRate(S.rate + 0.05, true);
+$('speedReset').onclick = () => setRate(1, true);
 function updateSleepBtn() {
-  $('sleepBtn').textContent = A.sleepAt ? `定時 ${Math.max(1, Math.round((A.sleepAt - Date.now()) / 60000))} 分` : '定時 關';
+  $('sleepBtnText').textContent = A.sleepAt ? `${Math.max(1, Math.round((A.sleepAt - Date.now()) / 60000))} 分鐘` : '定時 關';
 }
 $('sleepBtn').onclick = () => sheet('sleepSheet', true);
 document.querySelectorAll('[data-sleep]').forEach(b => b.onclick = () => {
@@ -1034,20 +1065,33 @@ $('shareSetup').onclick = async () => {
 };
 const SAMPLES = { yue: '你好，我係你嘅朗讀助手。今日天氣幾好，我哋一齊睇書啦。', eng: 'Hello, I will read your books and documents aloud.', cmn: '你好，我会为你朗读书本和文件。' };
 let sampleAudio = null;
+async function sampleBlob(voiceId, group, ms) {
+  const segs = [{ ...voiceSeg(voiceId), text: SAMPLES[group] }];
+  const key = await hashKey(JSON.stringify(segs));
+  try { const hit = await DB.get('audio', key); if (hit) return hit.blob; } catch (e) { }
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms || 30000);
+  let r;
+  try { r = await fetch(S.server + '/tts', { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: segs }) }); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? 'Mac mini 太耐冇回應' : '連唔到 Mac mini'); }
+  finally { clearTimeout(t); }
+  if (!r.ok) throw new Error(r.status === 401 ? '密碼唔啱' : 'Mac mini 暫時整唔到呢把聲（微軟語音服務繁忙）');
+  const blob = await r.blob();
+  DB.put('audio', { k: key, blob, t: Date.now(), size: blob.size }).catch(() => { });
+  return blob;
+}
 async function playSample(voiceId, group) {
   if (sampleAudio) { sampleAudio.pause(); sampleAudio = null; }
   if (!useCloud()) throw new Error('未接駁 Mac mini 聲音伺服器，暫時聽唔到自然人聲');
-  const segs = [{ ...voiceSeg(voiceId), text: SAMPLES[group] }];
-  const key = await hashKey(JSON.stringify(segs));
-  let blob = null;
-  try { const hit = await DB.get('audio', key); if (hit) blob = hit.blob; } catch (e) { }
-  if (!blob) {
-    const r = await fetch(S.server + '/tts', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Reader-Key': S.key }, body: JSON.stringify({ segments: segs }) });
-    if (!r.ok) throw new Error(r.status === 401 ? '密碼唔啱' : '伺服器出錯 ' + r.status);
-    blob = await r.blob();
-    DB.put('audio', { k: key, blob, t: Date.now(), size: blob.size }).catch(() => { });
-  }
+  const blob = await sampleBlob(voiceId, group);
   sampleAudio = new Audio(URL.createObjectURL(blob)); sampleAudio.playbackRate = S.rate; sampleAudio.play();
+}
+// Make the samples of one language ahead, one at a time, so 試聽 plays at once later.
+let warming = null;
+async function warmSamples(group) {
+  if (warming === group || !useCloud() || A.serverDown) return;
+  warming = group;
+  try { for (const x of VOICES[group]) { if (warming !== group) break; try { await sampleBlob(x[0], group, 45000); } catch (e) { } } }
+  finally { if (warming === group) warming = null; }
 }
 $('testVoice').onclick = async () => {
   const group = A.book ? A.book.group : 'yue';
@@ -1065,33 +1109,40 @@ $('dlStart').onclick = () => { if (!cloudNarrator.downloading) cloudNarrator.dow
 $('dlStop').onclick = () => { cloudNarrator.downloading = false; };
 
 /* ---- voice picker in the player: each person picks their own voice on their own phone ---- */
-$('voiceBtn').onclick = () => {
+function renderVoiceSheet() {
   const group = A.book ? A.book.group : 'yue';
-  const name = { yue: '廣東話', eng: 'English', cmn: '普通話' }[group];
-  $('voiceSheetTitle').textContent = `揀${name}聲音`;
+  document.querySelectorAll('#langRow button').forEach(b => b.classList.toggle('on', b.dataset.group === group));
+  $('voiceSheetTitle').textContent = `揀${GROUP_NAME[group]}聲音`;
   if (!useCloud() || A.serverDown) {
     $('voiceNote').className = 'banner';
-    $('voiceNote').textContent = '而家未接駁 Mac mini，所以只有 iPhone 內置一把聲（電腦聲），揀邊個名都係同一把聲。接駁之後先有曉曼、曉佳、雲龍等自然人聲揀。';
+    $('voiceNote').textContent = '而家未接駁 Mac mini，所以只有手機內置一把聲（電腦聲），揀邊個名都係同一把聲。接駁之後先有曉曼、曉佳、雲龍等自然人聲揀。';
     $('voiceList').innerHTML = '<button class="big primary" id="voiceConnect">📋 接駁 Mac mini 自然人聲</button>';
     $('voiceConnect').onclick = () => { sheet('voiceSheet', false); pasteSetup(); };
-    sheet('voiceSheet', true);
     return;
   }
+  $('voiceNote').className = 'hint'; $('voiceNote').textContent = '撳「▶ 試聽」先聽吓，撳個名就用嗰把聲。';
   $('voiceList').innerHTML = VOICES[group].map(x => `<div class="voiceRow${x[0] === S.voice[group] ? ' on' : ''}" data-v="${x[0]}">
-      <button class="pick">${esc(voiceLabel(x))}${x[0] === S.voice[group] ? '　✓' : ''}</button><button class="try" aria-label="試聽"${useCloud() ? '' : ' disabled'}>${useCloud() ? '▶ 試聽' : '未接駁'}</button></div>`).join('');
-  $('voiceNote').textContent = useCloud() ? '' : '⚠️ 未接駁 Mac mini 聲音伺服器。而家讀書用緊 iPhone 內置聲（電腦聲），呢度嘅自然人聲要接駁咗先用到。';
-  $('voiceNote').className = useCloud() ? 'hint' : 'banner';
+      <button class="pick">${esc(voiceLabel(x))}${x[0] === S.voice[group] ? '　✓' : ''}</button><button class="try" aria-label="試聽">▶ 試聽</button></div>`).join('');
   $('voiceList').querySelectorAll('.voiceRow').forEach(row => {
-    const v = row.dataset.v;
-    row.querySelector('.try').onclick = async () => { try { await playSample(v, group); } catch (e) { alert('試聽失敗：' + e.message); } };
+    const v = row.dataset.v, tryBtn = row.querySelector('.try');
+    tryBtn.onclick = async () => {
+      if (tryBtn.classList.contains('wait')) return;
+      tryBtn.classList.add('wait'); tryBtn.classList.remove('bad'); tryBtn.textContent = '⏳ 整緊';
+      try { await playSample(v, group); tryBtn.textContent = '▶ 試聽'; }
+      catch (e) { tryBtn.textContent = '↻ 再試'; tryBtn.classList.add('bad'); $('voiceNote').className = 'banner'; $('voiceNote').textContent = e.message + '，等幾秒再撳「↻ 再試」。'; }
+      finally { tryBtn.classList.remove('wait'); }
+    };
     row.querySelector('.pick').onclick = () => {
       S.voice[group] = v; saveSettings(); sheet('voiceSheet', false);
       if (sampleAudio) sampleAudio.pause();
-      restartIfPlaying(); status('已轉聲音：' + VOICES[group].find(x => x[0] === v)[1]);
+      updateVoiceBtn();
+      const name = VOICES[group].find(x => x[0] === v)[1];
+      if (A.narrator && A.state !== 'idle') { restartIfPlaying(); status('轉緊聲音：' + name + '…'); } else status('已轉聲音：' + name);
     };
   });
-  sheet('voiceSheet', true);
-};
+  warmSamples(group);
+}
+$('voiceBtn').onclick = () => { renderVoiceSheet(); sheet('voiceSheet', true); };
 
 function pasteSetup() {
   $('setupText').value = ''; $('setupResult').innerHTML = ''; $('setupTry').classList.add('hidden');

@@ -30,6 +30,13 @@ CACHE.mkdir(parents=True, exist_ok=True)
 VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$")
 PITCH_RE = re.compile(r"^[+-]\d{1,2}Hz$")
 SEM = asyncio.Semaphore(3)   # be gentle with Microsoft's service
+BG_SEM = asyncio.Semaphore(1)  # making whole books in the background: one part at a time
+LIVE = {"n": 0, "last": 0.0}  # phones waiting for voice right now go first
+INFLIGHT = {}                  # same part asked twice at once: make it once
+
+
+def log(*a):
+    print(time.strftime("%d/%m %H:%M:%S"), *a, flush=True)
 MAX_CHARS = 5000
 
 
@@ -65,29 +72,50 @@ async def mw(req, handler):
 BYTES_PER_SEC = 6000          # edge-tts MP3: 48 kbit/s mono, constant bit rate
 
 
-async def synth_one(voice, text, pitch="+0Hz"):
+async def synth_one(voice, text, pitch="+0Hz", bg=False):
     """Returns (mp3 bytes, [(seconds, word), ...]) - the word times drive the on-screen highlight."""
     last = None
     for attempt in range(4):              # edge-tts fails now and then: retry before giving up
         try:
-            async with SEM:
+            if bg:                         # background work waits while a phone is waiting for voice
+                while LIVE["n"] or time.time() - LIVE["last"] < 3:
+                    await asyncio.sleep(0.3)
+            async with (BG_SEM if bg else _NOOP), SEM:
                 out, words = bytearray(), []
                 try:
                     com = edge_tts.Communicate(text, voice, pitch=pitch, boundary="WordBoundary")
                 except TypeError:          # older edge-tts: word boundaries are the default
                     com = edge_tts.Communicate(text, voice, pitch=pitch)
-                async for chunk in com.stream():
-                    if chunk["type"] == "audio":
-                        out += chunk["data"]
-                    elif chunk["type"] == "WordBoundary":
-                        words.append((chunk["offset"] / 1e7, chunk.get("text", "")))
+                async def collect():
+                    async for chunk in com.stream():
+                        if chunk["type"] == "audio":
+                            out.extend(chunk["data"])
+                        elif chunk["type"] == "WordBoundary":
+                            words.append((chunk["offset"] / 1e7, chunk.get("text", "")))
+                # Microsoft sometimes hangs about 15 s and then sends nothing: give up sooner and try again
+                await asyncio.wait_for(collect(), timeout=(8 if not bg else 15) + len(text) / 20)
             if len(out) > 500:
                 return bytes(out), words
             last = "empty audio"
+        except asyncio.TimeoutError:
+            last = "no answer from Microsoft in time"
         except Exception as e:  # noqa
-            last = str(e)
-        await asyncio.sleep(1.5 * (attempt + 1))
+            last = f"{type(e).__name__}: {e}"
+        log("voice retry", attempt + 1, voice, pitch, len(text), "chars", "bg" if bg else "live", "-", str(last)[:160])
+        await asyncio.sleep((0.5 if not bg else 2.0) * (attempt + 1))
+    log("voice FAILED", voice, pitch, "bg" if bg else "live", "-", str(last)[:200])
     raise web.HTTPBadGateway(reason=f"edge-tts failed: {last}"[:200])
+
+
+class _Noop:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+_NOOP = _Noop()
 
 
 def seg_times(texts, words, start):
@@ -139,13 +167,33 @@ def runs_of(segs):
     return runs, key, chars
 
 
-async def make_audio(segs):
+async def make_audio(segs, bg=False):
     """Returns (key, mp3 bytes, times header, hit). Saved in the cache so it's made only once."""
     runs, key, chars = runs_of(segs)
     f, ft, fw = CACHE / f"{key}.mp3", CACHE / f"{key}.times", CACHE / f"{key}.words"
     if f.exists():
         return key, f.read_bytes(), (ft.read_text() if ft.exists() else ""), True
-    results = await asyncio.gather(*[synth_one(vp[0], " ".join(ts), vp[1]) for vp, ts, _ in runs])
+    if key in INFLIGHT:                  # already being made (e.g. by the background job): wait for it
+        try:
+            await asyncio.shield(INFLIGHT[key])
+        except Exception:  # noqa
+            pass
+        if f.exists():
+            return key, f.read_bytes(), (ft.read_text() if ft.exists() else ""), True
+    fut = asyncio.get_running_loop().create_future(); INFLIGHT[key] = fut
+    try:
+        res = await _make(runs, key, segs, f, ft, fw, bg)
+        fut.set_result(True)
+        return res
+    except BaseException as e:
+        fut.set_exception(e if isinstance(e, Exception) else RuntimeError("stopped")); fut.exception()
+        raise
+    finally:
+        INFLIGHT.pop(key, None)
+
+
+async def _make(runs, key, segs, f, ft, fw, bg):
+    results = await asyncio.gather(*[synth_one(vp[0], " ".join(ts), vp[1], bg) for vp, ts, _ in runs])
     audio, times, words, t0 = bytearray(), [None] * len(segs), [], 0.0
     for (vp, ts, ns), (mp3, wds) in zip(runs, results):
         st, wl = seg_times(ts, wds, t0)
@@ -162,7 +210,11 @@ async def make_audio(segs):
 
 async def tts(req):
     body = await req.json()
-    key, audio, xt, hit = await make_audio(body.get("segments") or [])
+    LIVE["n"] += 1
+    try:
+        key, audio, xt, hit = await make_audio(body.get("segments") or [])
+    finally:
+        LIVE["n"] -= 1; LIVE["last"] = time.time()
     h = {"X-Cache": "HIT" if hit else "MISS", "X-Key": key}
     if xt:
         h["X-Times"] = xt
@@ -178,20 +230,30 @@ async def words(req):
 
 
 # ---------------- background: make a whole book on the Mac ----------------
-JOBS = {}   # job id -> {"total", "done", "failed", "parts", "t"}
+JOBS = {}   # job id -> {"total", "done", "failed", "parts", "t", "book"}
+RUNNER = {"task": None}
 
 
-async def run_job(jid):
-    j = JOBS[jid]
-    for segs in j["parts"]:
-        if JOBS.get(jid) is not j:
+async def run_jobs():
+    """Makes one part at a time, taking turns between the books being made, and slows down when
+    Microsoft starts refusing (making more would only fail more and slow the phones down)."""
+    fails, turn = 0, 0
+    while True:
+        busy = [j for j in JOBS.values() if j["parts"]]
+        if not busy:
+            RUNNER["task"] = None
             return
+        j = busy[turn % len(busy)]; turn += 1
+        segs = j["parts"].pop(0)
         try:
-            await make_audio(segs)
+            await make_audio(segs, bg=True)
+            fails = 0
         except Exception:  # noqa  (bad part or Microsoft hiccup: skip, the phone retries it later)
-            j["failed"] += 1
+            j["failed"] += 1; fails += 1
+            wait = min(300, 15 * 2 ** min(fails - 1, 5))
+            log("background making paused", wait, "s after", fails, "failures in a row")
+            await asyncio.sleep(wait)
         j["done"] += 1; j["t"] = time.time()
-    j["parts"] = []
 
 
 async def prepare(req):
@@ -199,7 +261,7 @@ async def prepare(req):
         j = JOBS.get(req.query.get("job", ""))
         return web.json_response({"done": j["done"], "total": j["total"], "failed": j["failed"]} if j else {"done": 0, "total": 0, "failed": 0, "none": True})
     body = await req.json()
-    jid, parts = str(body.get("job", ""))[:80], body.get("parts") or []
+    jid, parts, book = str(body.get("job", ""))[:80], body.get("parts") or [], str(body.get("book", ""))[:120]
     if not jid or not isinstance(parts, list) or len(parts) > 5000:
         raise web.HTTPBadRequest(reason="bad job")
     old = JOBS.get(jid)
@@ -207,8 +269,15 @@ async def prepare(req):
         return web.json_response({"done": old["done"], "total": old["total"], "failed": old["failed"]})
     for k in [k for k, v in JOBS.items() if time.time() - v["t"] > 86400]:
         JOBS.pop(k, None)
-    JOBS[jid] = {"total": len(parts), "done": 0, "failed": 0, "parts": parts, "t": time.time()}
-    asyncio.get_running_loop().create_task(run_job(jid))
+    if book:                              # same person, same book, new voice or language: drop the old job
+        for k, v in list(JOBS.items()):
+            if v.get("book") == book and k != jid and v["parts"]:
+                log("background job replaced:", len(v["parts"]), "parts dropped")
+                v["total"] = v["done"]; v["parts"] = []
+    JOBS[jid] = {"total": len(parts), "done": 0, "failed": 0, "parts": list(parts), "t": time.time(), "book": book}
+    log("background job:", len(parts), "parts")
+    if not RUNNER["task"]:
+        RUNNER["task"] = asyncio.get_running_loop().create_task(run_jobs())
     return web.json_response({"done": 0, "total": len(parts), "failed": 0})
 
 
@@ -525,7 +594,7 @@ async def fetch_page(req):
 
 
 async def health(req):
-    return web.json_response({"ok": True, "app": "reader-tts", "engine": "edge-tts", "version": "2.5", "times": True, "words": True,
+    return web.json_response({"ok": True, "app": "reader-tts", "engine": "edge-tts", "version": "2.6", "times": True, "words": True,
                               "accounts": True, "prepare": True, "sheet": bool(SHEET.conf()), "sheetOk": SHEET.ok})
 
 
