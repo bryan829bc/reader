@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.5.0';
+const VERSION = '2.5.1';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -58,15 +58,36 @@ function applySetupCode(text) {
   }
   return false;
 }
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const STANDALONE = navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+function encodeSetup() { return btoa(unescape(encodeURIComponent(JSON.stringify({ u: S.server, k: S.key })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 function readSetupLink() {
+  const q = new URLSearchParams(location.search).get('setup');
+  // A Home Screen icon carries the setup in its own address (?setup=). Use it only when this app isn't connected yet,
+  // so a later setup pasted inside the app is never replaced by the icon's older one.
+  if (q && !/^#setup=/.test(location.hash)) {
+    if (S.server && S.key) return false;
+    const ok = applySetupCode('#setup=' + q); if (ok) sessionStorage.setItem('reader.setupOk', '1');
+    return ok;
+  }
   if (!/^#setup=/.test(location.hash)) return false;
   const ok = applySetupCode(location.hash);
   if (ok) sessionStorage.setItem('reader.setupOk', '1');
   history.replaceState(null, '', location.pathname + location.search);
+  keepSetupInAddress();
   return ok;
 }
+// iPhone Safari: keep the setup in the page address, so "Add to Home Screen" makes an icon that opens connected.
+function keepSetupInAddress() {
+  if (!IOS || STANDALONE || !(S.server && S.key)) return;
+  const p = new URLSearchParams(location.search), code = encodeSetup();
+  if (p.get('setup') === code) return;
+  p.set('setup', code);
+  history.replaceState(null, '', location.pathname + '?' + p.toString());
+}
 readSetupLink();
-window.addEventListener('hashchange', () => { if (readSetupLink()) { A.serverDown = false; renderHome(); } });
+keepSetupInAddress();
+window.addEventListener('hashchange', () => { if (readSetupLink()) { A.serverDown = false; keepSetupInAddress(); renderHome(); } });
 async function serverAlive() {
   if (!S.server) return false;
   try {
@@ -801,7 +822,8 @@ async function renderHome() {
   if (useCloud() && A.serverDown) banner.push('⚠️ 連唔到 Mac mini 聲音伺服器（部 Mac 熄咗或者斷咗網？）。而家會用手機內置聲。');
   if (!useCloud()) banner.push('⚠️ 未接駁聲音伺服器：而家讀書係手機內置聲（電腦聲），鎖機可能會停。Bryan 喺 Mac mini 裝好伺服器之後，用佢傳嘅設定連結打開一次，就會變自然人聲。');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  if (ios && !navigator.standalone && !localStorage.getItem('reader.iosTip')) banner.push('小貼士：喺 Safari 撳「分享」→「加至主畫面」，以後好似 App 咁用。');
+  if (ios && !STANDALONE && useCloud()) banner.push('📲 加到主畫面：撳 Safari 下面嘅「分享」⬆️ →「加至主畫面」→「新增」。之後由主畫面個「朗讀」圖示開，已經接駁好。如果之前加過，先刪咗舊圖示再加過。');
+  else if (ios && !STANDALONE && !localStorage.getItem('reader.iosTip')) banner.push('小貼士：喺 Safari 撳「分享」→「加至主畫面」，以後好似 App 咁用。');
   if (useCloud() && !A.serverDown && A.serverVer && !A.serverTimes && !localStorage.getItem('reader.macTipSeen')) banner.push('💡 部 Mac mini 嘅聲音伺服器係舊版：讀緊邊句嘅 highlight 只會大約跟住。喺 Mac「終端機」再貼一次安裝指令，就會準確跟住讀（設定連結唔使換）。');
   if (banner.length) banner.push(`（版本 ${VERSION}）`);
   $('banner').innerHTML = banner.map(esc).join('<br>') + (!useCloud() || A.serverDown ? '<button class="big primary" id="pasteSetupBtn">📋 貼上設定連結</button>' : '');
@@ -1098,7 +1120,7 @@ $('setupGo').onclick = async () => {
   out.innerHTML = html + line(true, '3. 密碼啱') + line(true, '4. 整到自然人聲，接駁完成！');
   $('setupTry').classList.remove('hidden');
   $('setupTry').onclick = () => { const a = new Audio(URL.createObjectURL(blob)); a.play(); };
-  renderHome();
+  keepSetupInAddress(); renderHome();
 };
 // On start: check the Mac is reachable and the password still works, so the warnings tell the truth.
 if (useCloud()) (async () => {
