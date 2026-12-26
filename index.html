@@ -33,10 +33,19 @@
 <!-- ============ 邊個 WHO ============ -->
 <section id="who" class="view">
   <header class="top"><h1>📖 邊個聽緊？</h1></header>
-  <p class="hint">揀你嘅名，入你自己嘅書架。每人有自己嘅 4 位密碼，其他人睇唔到你嘅書。</p>
+  <p class="hint">揀你嘅名，入你自己嘅書架。每人有自己嘅 4 位密碼，其他家人入唔到你嘅書架。密碼由 Bryan 喺 Google 表保管，唔記得可以搵佢重設。</p>
   <div id="whoList" class="whoGrid"></div>
   <p class="hint" id="whoNote"></p>
 </section>
+
+<div id="acctSheet" class="sheet hidden" role="dialog">
+  <div class="sheetBody">
+    <h2>👤 <span id="acctName"></span></h2>
+    <button class="big" id="acctPin">🔑 改我嘅 4 位密碼</button>
+    <button class="big" id="acctSwitch">👥 轉第二個人</button>
+    <button class="big ghost" data-close>取消</button>
+  </div>
+</div>
 
 <div id="pinSheet" class="sheet hidden" role="dialog">
   <div class="sheetBody pin">
@@ -219,7 +228,7 @@
   <div class="card">
     <h3>我嘅戶口</h3>
     <button class="big hidden" id="changePin">🔑 改我嘅 4 位密碼</button>
-    <p class="hint">書同讀到邊度存喺 Mac mini，用邊部手機入返自己戶口都會同步。Mac 熄咗嘅時候，手機照樣用到已經有嘅書。</p>
+    <p class="hint">書同讀到邊度存喺 Mac mini，用邊部手機入返自己戶口都會同步。Mac 熄咗嘅時候，手機照樣用到已經有嘅書。<br>密碼由 Bryan 喺 Google 表保管，佢睇到同可以幫你重設。改咗密碼之後，其他手機要用新密碼再登入。</p>
   </div>
   <div class="card">
     <h3>儲存</h3>

@@ -8,6 +8,8 @@ Same API as the Cloudflare Worker, so the Reader app can point at either:
   Family accounts (books + reading position kept on this Mac, synced to every phone):
   GET /users, POST /users/pin, POST /login, GET /lib, GET|PUT|DELETE /lib/{id}, POST /lib/{id}/pos, GET|PUT /prefs
   Background making of a whole book: POST /prepare, GET /prepare?job=
+  Passcodes can also live in Bryan's Google Sheet (server/sheet/Code.gs): this Mac reads it every few
+  minutes and writes passcodes changed in the app back to it. Connection is in ~/ReaderTTS/sheet.json.
   Word times for highlighting: GET /words/{key}
 Every request except /health needs header X-Reader-Key == READER_KEY.
 
@@ -252,10 +254,11 @@ def need_user(req):
 
 
 async def list_users(req):
+    await SHEET.refresh(max_age=60)
     return web.json_response([{"id": k, "name": v["name"], "hasPin": bool(v.get("pin"))} for k, v in users().items()])
 
 
-def check_pin(uid, pin):
+def check_pin(uid, pin, count=True):
     u = users().get(uid)
     if not u:
         raise web.HTTPNotFound(reason="no user")
@@ -266,11 +269,125 @@ def check_pin(uid, pin):
         return u, False
     ok = hmac.compare_digest(pin_hash(pin, u["salt"]), u["pin"])
     if not ok:                                  # 5 wrong tries: locked for 5 minutes
-        fails += 1
+        fails += 1 if count else 0
         TRIES[uid] = [0, time.time() + 300] if fails >= 5 else [fails, 0]
         raise web.HTTPForbidden(reason="pin")
     TRIES.pop(uid, None)
     return u, True
+
+
+def revoke(uid, keep=None):
+    """End every login of this person (except `keep`), e.g. after their passcode changed."""
+    toks = jload(TOKENS_F, {})
+    left = {t: u for t, u in toks.items() if u != uid or t == keep}
+    if len(left) != len(toks):
+        jsave(TOKENS_F, left)
+
+
+def set_local_pin(uid, pin, at_ms, keep=None):
+    us = users(); salt = secrets.token_hex(16)
+    us[uid].update(salt=salt, pin=pin_hash(pin, salt), pinAt=int(at_ms)); jsave(USERS_F, us)
+    TRIES.pop(uid, None)
+    revoke(uid, keep)
+
+
+# ---------------- Bryan's Google Sheet of passcodes ----------------
+SHEET_F = pathlib.Path(os.environ.get("SHEET_FILE", str(CACHE.parent / "sheet.json")))
+PENDING_F = DATA / "pending_pins.json"     # passcodes set in the app, not yet written to the sheet
+
+
+class SheetSync:
+    def __init__(self):
+        self.last = 0.0; self.ok = None; self.lock = asyncio.Lock()
+
+    def conf(self):
+        c = jload(SHEET_F, None)
+        ok_host = c and (c.get("u", "").startswith("https://script.google.com/") or (os.environ.get("READER_TEST") and c.get("u", "").startswith("http://127.0.0.1:")))
+        return c if ok_host and c.get("s") else None
+
+    async def call(self, body):
+        c = self.conf()
+        if not c:
+            return None
+        async with ClientSession(timeout=ClientTimeout(total=25)) as sess:
+            async with sess.post(c["u"], data=json.dumps({**body, "s": c["s"]}), headers={"Content-Type": "text/plain"}) as r:
+                txt = await r.text()
+        j = json.loads(txt)
+        if j.get("error"):
+            raise RuntimeError(j["error"])
+        return j
+
+    async def refresh(self, max_age=0):
+        """Read the sheet; a passcode Bryan typed there wins when it is newer than this Mac's."""
+        if not self.conf():
+            return
+        if self.lock.locked():                  # one is running: wait for it instead of starting another
+            async with self.lock:
+                return
+        if time.time() - self.last < max_age:
+            return
+        async with self.lock:
+            if time.time() - self.last < max_age:
+                return
+            self.last = time.time()
+            try:
+                await self.push_pending()
+                j = await self.call({"a": "list"})
+                self.ok = True
+            except Exception:  # noqa  (Google unreachable: keep the passcodes this Mac already has)
+                self.ok = False
+                return
+            us = users(); pend = jload(PENDING_F, {}); changed = False
+            for row in j.get("users", []):
+                uid, name, pin, ms = str(row.get("id", "")).lower(), str(row.get("name", "")).strip(), str(row.get("pin", "")), int(row.get("ms") or 0)
+                if not ID_RE.match(uid):
+                    continue
+                if uid not in us:                       # a new person added as a row in the sheet
+                    us[uid] = {"name": name or uid}; jsave(USERS_F, us); changed = True
+                elif name and us[uid].get("name") != name:
+                    us[uid]["name"] = name; jsave(USERS_F, us)
+                if not re.match(r"^\d{4}$", pin):
+                    continue                            # empty or wrong cell: never clears a passcode
+                u = us[uid]
+                same = u.get("pin") and hmac.compare_digest(pin_hash(pin, u["salt"]), u["pin"])
+                if same:
+                    if uid in pend and pend[uid]["pin"] == pin:
+                        pend.pop(uid); jsave(PENDING_F, pend)
+                    continue
+                if not u.get("pin") or ms > int(u.get("pinAt") or 0):
+                    set_local_pin(uid, pin, ms or time.time() * 1000)
+                    us = users()
+                    if uid in pend:
+                        pend.pop(uid); jsave(PENDING_F, pend)
+            return changed
+
+    async def push_pending(self):
+        pend = jload(PENDING_F, {})
+        for uid, p in list(pend.items()):
+            await self.call({"a": "set", "id": uid, "name": users().get(uid, {}).get("name", uid), "pin": p["pin"], "ms": p["ms"]})
+            pend.pop(uid); jsave(PENDING_F, pend)
+
+    def queue(self, uid, pin, ms):
+        if not self.conf():
+            return
+        pend = jload(PENDING_F, {}); pend[uid] = {"pin": pin, "ms": int(ms)}; jsave(PENDING_F, pend)
+        try:
+            os.chmod(PENDING_F, 0o600)
+        except OSError:
+            pass
+        self.last = 0
+        asyncio.get_running_loop().create_task(self.refresh())
+
+
+SHEET = SheetSync()
+
+
+async def sheet_loop(app):
+    async def loop():
+        while True:
+            await SHEET.refresh()
+            await asyncio.sleep(300)
+    app["sheet_task"] = asyncio.get_running_loop().create_task(loop())
 
 
 def new_token(uid):
@@ -284,19 +401,30 @@ async def set_pin(req):
     uid, pin, new = str(b.get("user", "")), str(b.get("pin", "")), str(b.get("newPin", ""))
     if not re.match(r"^\d{4}$", new):
         raise web.HTTPBadRequest(reason="pin must be 4 digits")
+    if uid in users() and not users()[uid].get("pin"):
+        await SHEET.refresh(max_age=15)
+        if users()[uid].get("pin") and not pin:          # Bryan already set one in the sheet
+            return web.json_response({"error": "has pin", "hasPin": True}, status=409)
     us = users()
     u, had = check_pin(uid, pin)
     if u.get("pin") and not had:
         raise web.HTTPForbidden(reason="pin")
-    salt = secrets.token_hex(16)
-    us[uid].update(salt=salt, pin=pin_hash(new, salt)); jsave(USERS_F, us)
-    return web.json_response({"token": new_token(uid), "user": uid, "name": us[uid]["name"]})
+    tok = new_token(uid); ms = time.time() * 1000
+    set_local_pin(uid, new, ms, keep=tok)     # ends this person's logins on other phones
+    SHEET.queue(uid, new, ms)
+    return web.json_response({"token": tok, "user": uid, "name": us[uid]["name"]})
 
 
 async def login(req):
     b = await req.json()
     uid, pin = str(b.get("user", "")), str(b.get("pin", ""))
-    u, ok = check_pin(uid, pin)
+    if uid in users() and not users()[uid].get("pin"):
+        await SHEET.refresh(max_age=15)
+    try:
+        u, ok = check_pin(uid, pin)
+    except web.HTTPForbidden:                  # maybe Bryan just changed it in the sheet: look, then try once more
+        await SHEET.refresh(max_age=15)
+        u, ok = check_pin(uid, pin, count=False)
     if not u.get("pin"):
         return web.json_response({"needPin": True}, status=409)
     return web.json_response({"token": new_token(uid), "user": uid, "name": u["name"]})
@@ -397,10 +525,12 @@ async def fetch_page(req):
 
 
 async def health(req):
-    return web.json_response({"ok": True, "app": "reader-tts", "engine": "edge-tts", "version": "2.4", "times": True, "words": True, "accounts": True, "prepare": True})
+    return web.json_response({"ok": True, "app": "reader-tts", "engine": "edge-tts", "version": "2.5", "times": True, "words": True,
+                              "accounts": True, "prepare": True, "sheet": bool(SHEET.conf()), "sheetOk": SHEET.ok})
 
 
 app = web.Application(middlewares=[mw], client_max_size=30_000_000)
+app.on_startup.append(sheet_loop)
 app.add_routes([web.get("/", health), web.get("/health", health), web.post("/tts", tts), web.get("/fetch", fetch_page),
                 web.get("/words/{key}", words), web.post("/prepare", prepare), web.get("/prepare", prepare),
                 web.get("/users", list_users), web.post("/users/pin", set_pin), web.post("/login", login),

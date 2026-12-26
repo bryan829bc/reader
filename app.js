@@ -3,7 +3,7 @@
    when the phone is locked. Text -> audio comes from the family TTS server (Cloudflare Worker
    with Azure, or the Mac mini edge-tts server). Phone's own voice is the offline fallback. */
 'use strict';
-const VERSION = '2.4.0';
+const VERSION = '2.5.0';
 
 /* ====================== voices ====================== */
 // Microsoft neural voices available through edge-tts on the Mac mini (checked 22/12/2026).
@@ -787,7 +787,7 @@ function busy(msg) { if (msg) { $('busyText').textContent = msg; sheet('busy', t
 async function renderHome() {
   const me = Acct.get();
   const books = (await DB.all('books')).filter(b => me ? b.owner === me.id : !b.owner).sort((a, b) => (b.last || b.added) - (a.last || a.added));
-  $('whoBtn').classList.toggle('hidden', !me); if (me) $('whoBtn').textContent = `👤 ${me.name} · 轉人`;
+  $('whoBtn').classList.toggle('hidden', !me); if (me) $('whoBtn').textContent = `👤 ${me.name} · 密碼／轉人`;
   $('changePin').classList.toggle('hidden', !me);
   $('emptyHint').classList.toggle('hidden', books.length > 0);
   $('bookList').innerHTML = books.map(b => {
@@ -1235,11 +1235,11 @@ $('whoList').addEventListener('click', e => {
 /* ---- PIN pad ---- */
 const P = { user: '', name: '', mode: '', typed: '', first: '', old: '' };
 const PIN_TEXT = {
-  login: n => [`${n}，請入密碼`, '4 位數字'],
-  new1: n => [`${n}，設定你嘅密碼`, '揀 4 個數字，其他人就睇唔到你嘅書'],
+  login: n => [`${n}，請入密碼`, '4 位數字。唔記得可以搵 Bryan。'],
+  new1: n => [`${n}，設定你嘅密碼`, '揀 4 個數字。Bryan 會喺佢嘅 Google 表記低大家嘅密碼，唔記得可以搵佢重設。'],
   new2: n => ['再入多一次', '確認你嘅 4 位密碼'],
   old: n => ['入你而家嘅密碼', ''],
-  chg1: n => ['入新密碼', '4 位數字'],
+  chg1: n => ['入新密碼', '4 位數字。新密碼會寫入 Bryan 嘅 Google 表，其他手機要重新登入。'],
   chg2: n => ['再入多一次新密碼', ''],
 };
 function pinAsk(o) {
@@ -1264,6 +1264,7 @@ $('pinPad').addEventListener('click', async e => {
     if (pin !== P.first) { pinAsk({ mode: P.mode === 'new2' ? 'new1' : 'chg1' }); $('pinErr').textContent = '兩次唔一樣，再嚟過'; return; }
     const r = await api('/users/pin', { method: 'POST', body: JSON.stringify({ user: P.user, pin: P.old || '', newPin: pin }) });
     if (r.ok) { if (P.mode === 'chg2') { Acct.set({ id: r.j.user, name: r.j.name, token: r.j.token }); sheet('pinSheet', false); alert('密碼改好咗 ✅'); } else loggedIn(r.j); }
+    else if (r.status === 409 && r.j && r.j.hasPin) { pinAsk({ mode: 'login' }); $('pinHint').textContent = 'Bryan 已經幫你設咗密碼，請入嗰 4 個數字（唔知就問佢）。'; }
     else pinFail(r);
     return;
   }
@@ -1275,10 +1276,12 @@ $('pinPad').addEventListener('click', async e => {
 });
 function pinFail(r) {
   P.typed = ''; drawDots();
-  $('pinErr').textContent = r.status === 403 ? '密碼唔啱，再試吓' : r.status === 429 ? '試錯太多次，等 5 分鐘再試' : r.status === 0 ? '連唔到 Mac mini' : '出錯：' + ((r.j && r.j.error) || r.status);
+  $('pinErr').textContent = r.status === 403 ? '密碼唔啱，再試吓。唔記得就搵 Bryan 喺 Google 表睇。' : r.status === 429 ? '試錯太多次，等 5 分鐘再試' : r.status === 0 ? '連唔到 Mac mini' : '出錯：' + ((r.j && r.j.error) || r.status);
   if (P.mode === 'chg2' || P.mode === 'chg1') P.mode = 'old';
 }
-$('whoBtn').onclick = () => { if (confirm('轉第二個人？')) logout(); };
+$('whoBtn').onclick = () => { const a = Acct.get(); if (!a) return; $('acctName').textContent = a.name; sheet('acctSheet', true); };
+$('acctPin').onclick = () => { sheet('acctSheet', false); const a = Acct.get(); if (a) pinAsk({ user: a.id, name: a.name, mode: 'old', old: '' }); };
+$('acctSwitch').onclick = () => { sheet('acctSheet', false); logout(); };
 $('changePin').onclick = () => { const a = Acct.get(); if (a) pinAsk({ user: a.id, name: a.name, mode: 'old', old: '' }); };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Sync.full(); else if (A.book) Sync.pushPos(A.book, true); });
 
